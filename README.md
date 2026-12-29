@@ -20,3 +20,15 @@ A download-only catalogue website and Telegram admin bot for media you own, are 
 Only upload or distribute content you own, are licensed to distribute, or that is public domain. Never commit `.env`, bot tokens, API hashes, or Telegram session strings.
 
 This is the initial project foundation; Telegram-backed download delivery and full admin workflows are staged for subsequent implementation and testing.
+
+## Admin dashboard and bot upload flow
+- Open `/admin` on the deployed site; the browser prompts for HTTP Basic credentials.
+- Set strong `ADMIN_USERNAME` and `ADMIN_PASSWORD` values. The dashboard refuses the sample default password.
+- Set `BOT_ADMIN_IDS` to a comma-separated list of numeric Telegram user IDs. The bot refuses to start if this is empty.
+- Add the bot as an administrator in `STORAGE_CHANNEL_ID` with permission to post messages.
+- Send a media item to the bot, then reply with metadata in this exact format: `Title | Category | Year | Quality`.
+- When the title already exists (case-insensitive exact title match), the new quality is added as a variant; otherwise a new catalogue title is created.
+- Supported category labels include Movie, TV Series, Anime, Documentary and Other.
+
+## Current milestone limitations
+This commit adds the first admin catalogue dashboard and Telegram media-to-catalogue workflow. The bot copies incoming media into the configured channel and stores the Telegram channel message reference in MongoDB. The public download endpoint is intentionally not enabled yet; Telegram-backed file delivery, robust series/season/episode management, poster metadata lookup, complete edit/variant deletion tools, and detailed analytics still require implementation and testing. Do not advertise downloads as operational until that delivery layer is complete.
