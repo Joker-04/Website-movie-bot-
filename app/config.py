@@ -1,0 +1,16 @@
+import os
+from dotenv import load_dotenv
+load_dotenv()
+
+class Settings:
+    app_name = os.getenv("APP_NAME", "MovieHub")
+    mongodb_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
+    mongodb_database = os.getenv("MONGODB_DATABASE", "moviehub")
+    bot_token = os.getenv("BOT_TOKEN", "")
+    storage_channel_id = os.getenv("STORAGE_CHANNEL_ID", "")
+    admin_ids = {int(x.strip()) for x in os.getenv("BOT_ADMIN_IDS", "").split(",") if x.strip()}
+    admin_username = os.getenv("ADMIN_USERNAME", "admin")
+    admin_password = os.getenv("ADMIN_PASSWORD", "change-this-password")
+    session_secret = os.getenv("SESSION_SECRET", "change-this-long-random-secret")
+
+settings = Settings()
