@@ -160,28 +160,40 @@ async def save_metadata(update, context):
     await message.reply_text(result + "\nOpen the website admin page to add a poster and description.")
 
 
-def main():
+telegram_app = None
+
+
+async def start_bot():
+    """Start Telegram polling inside the FastAPI process/event loop."""
+    global telegram_app
     if not settings.bot_token:
-        raise RuntimeError("BOT_TOKEN is required.")
+        raise RuntimeError("BOT_TOKEN is required for the combined website + bot service.")
     if not settings.admin_ids:
-        raise RuntimeError("Set BOT_ADMIN_IDS to your numeric Telegram user ID before starting the bot.")
+        raise RuntimeError("Set BOT_ADMIN_IDS to your numeric Telegram user ID.")
 
-    app = Application.builder().token(settings.bot_token).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CommandHandler("stats", stats))
-    app.add_handler(CommandHandler("cancel", cancel))
-    app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, save_metadata))
+    telegram_app = Application.builder().token(settings.bot_token).build()
+    telegram_app.add_handler(CommandHandler("start", start))
+    telegram_app.add_handler(CommandHandler("help", help_command))
+    telegram_app.add_handler(CommandHandler("stats", stats))
+    telegram_app.add_handler(CommandHandler("cancel", cancel))
+    telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
+    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, save_metadata))
 
-    # Python 3.14 no longer creates a default event loop automatically.
-    try:
-        asyncio.get_event_loop()
-    except RuntimeError:
-        asyncio.set_event_loop(asyncio.new_event_loop())
-
-    app.run_polling()
+    await telegram_app.initialize()
+    await telegram_app.updater.start_polling(drop_pending_updates=True)
+    await telegram_app.start()
+    log.info("MovieEra Telegram bot polling started.")
 
 
-if __name__ == "__main__":
-    main()
+async def stop_bot():
+    """Stop Telegram polling cleanly when FastAPI shuts down."""
+    global telegram_app
+    if telegram_app is None:
+        return
+    if telegram_app.updater and telegram_app.updater.running:
+        await telegram_app.updater.stop()
+    if telegram_app.running:
+        await telegram_app.stop()
+    await telegram_app.shutdown()
+    telegram_app = None
+    log.info("MovieEra Telegram bot stopped.")
