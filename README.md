@@ -31,3 +31,22 @@ This is the initial project foundation; Telegram-backed download delivery and fu
 
 ## Current milestone limitations
 This commit adds the first admin catalogue dashboard and Telegram media-to-catalogue workflow. The bot copies incoming media into the configured channel and stores the Telegram channel message reference in MongoDB. The public download endpoint is intentionally not enabled yet; Telegram-backed file delivery, robust series/season/episode management, poster metadata lookup, complete edit/variant deletion tools, and detailed analytics still require implementation and testing. Do not advertise downloads as operational until that delivery layer is complete.
+
+
+## Combined Koyeb website, admin bot and Telegram Mini App
+Run one Koyeb Web Service with:
+`uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+
+The FastAPI lifespan starts the admin bot polling process in the same service. Keep one Koyeb instance/replica to avoid competing Telegram polling workers.
+
+Configure `MINI_APP_URL=https://YOUR-KOYEB-DOMAIN/miniapp` after the service has a public HTTPS URL. The bot's `/start` reply displays a **Browse MovieEra** Web App button. You can also configure the same HTTPS URL as the bot's Main Mini App in BotFather.
+
+Public user routes:
+- `/miniapp` - Telegram Mini App interface
+- `/api/catalog` - catalogue search and categories
+- `/api/title/{id}` - title details and quality metadata
+- `/api/telegram/verify` - validates Telegram Mini App initData
+
+The Mini App validates Telegram initData server-side. Catalogue and title information is intentionally public. Admin upload handlers remain restricted to `BOT_ADMIN_IDS`.
+
+**Not yet complete:** secure Telegram-backed download delivery. The website download route still returns HTTP 501, and the Mini App displays quality options as unavailable until that feature is implemented and tested. Only distribute content you own, are licensed to distribute, or that is public domain.
