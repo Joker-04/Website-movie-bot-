@@ -9,6 +9,7 @@ from fastapi.templating import Jinja2Templates
 from bson import ObjectId
 from app.config import settings
 from app.database import titles, download_events
+from bot.main import start_bot, stop_bot
 
 security = HTTPBasic()
 
@@ -24,7 +25,11 @@ async def lifespan(app):
     await titles.create_index("title")
     await titles.create_index("category")
     await download_events.create_index("created_at")
-    yield
+    await start_bot()
+    try:
+        yield
+    finally:
+        await stop_bot()
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
