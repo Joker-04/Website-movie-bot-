@@ -4,6 +4,7 @@ import re
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 from app.config import settings
@@ -25,7 +26,19 @@ def authorized_user(update) -> bool:
 async def start(update, context):
     message = update.effective_message
     if message:
-        await message.reply_text("MovieEra admin bot is online. Use /help.")
+        if settings.mini_app_url:
+            keyboard = InlineKeyboardMarkup([[
+                InlineKeyboardButton("Browse MovieEra", web_app=WebAppInfo(url=settings.mini_app_url))
+            ]])
+            await message.reply_text(
+                "Welcome to MovieEra. Browse the catalogue using the button below.\n\n"
+                "Admin uploads are restricted to authorized administrators.",
+                reply_markup=keyboard,
+            )
+        else:
+            await message.reply_text(
+                "MovieEra bot is online. The Mini App launch URL is not configured yet. Use /help."
+            )
 
 
 async def help_command(update, context):

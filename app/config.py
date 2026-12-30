@@ -7,6 +7,7 @@ class Settings:
     mongodb_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
     mongodb_database = os.getenv("MONGODB_DATABASE", "moviehub")
     bot_token = os.getenv("BOT_TOKEN", "")
+    mini_app_url = os.getenv("MINI_APP_URL", "")
     storage_channel_id = os.getenv("STORAGE_CHANNEL_ID", "")
     admin_ids = {int(x.strip()) for x in os.getenv("BOT_ADMIN_IDS", "").split(",") if x.strip()}
     admin_username = os.getenv("ADMIN_USERNAME", "admin")
