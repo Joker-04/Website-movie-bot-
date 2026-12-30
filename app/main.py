@@ -1,9 +1,13 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
+import hmac
+import json
+from urllib.parse import parse_qsl
 from secrets import compare_digest
 from fastapi import FastAPI, Request, HTTPException, Depends, Form
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from bson import ObjectId
@@ -78,6 +82,92 @@ async def admin_delete_title(title_id: str, username: str = Depends(require_admi
         raise HTTPException(404, "Not found")
     await titles.update_one({"_id": ObjectId(title_id)}, {"$set": {"active": False, "updated_at": datetime.now(timezone.utc)}})
     return RedirectResponse("/admin", status_code=303)
+
+
+def verify_telegram_init_data(init_data: str):
+    """Validate Telegram Mini App initData using the official Web App HMAC scheme."""
+    if not settings.bot_token or not init_data:
+        raise HTTPException(401, "Telegram authentication data is missing.")
+    values = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = values.pop("hash", "")
+    if not received_hash:
+        raise HTTPException(401, "Invalid Telegram authentication data.")
+    data_check_string = "\n".join(f"{key}={value}" for key, value in sorted(values.items()))
+    secret_key = hmac.new(b"WebAppData", settings.bot_token.encode(), sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode(), sha256).hexdigest()
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        raise HTTPException(401, "Telegram authentication check failed.")
+    try:
+        auth_date = int(values.get("auth_date", "0"))
+        if abs(int(datetime.now(timezone.utc).timestamp()) - auth_date) > 86400:
+            raise HTTPException(401, "Telegram authentication data has expired.")
+        user = json.loads(values.get("user", "{}"))
+    except (ValueError, json.JSONDecodeError):
+        raise HTTPException(401, "Telegram user data is invalid.")
+    return user
+
+
+@app.get("/miniapp", response_class=HTMLResponse)
+async def mini_app():
+    from pathlib import Path
+    return HTMLResponse(Path("app/templates/miniapp.html").read_text(encoding="utf-8"))
+
+
+@app.get("/api/catalog")
+async def api_catalog(q: str = "", category: str = ""):
+    query = {"active": {"$ne": False}}
+    if q.strip():
+        query["title"] = {"$regex": q.strip(), "$options": "i"}
+    if category.strip():
+        query["category"] = category.strip()
+    docs = await titles.find(query, {"title": 1, "category": 1, "year": 1, "poster_url": 1, "description": 1}).sort("created_at", -1).to_list(100)
+    categories = await titles.distinct("category", {"active": {"$ne": False}})
+    return {
+        "items": [{
+            "id": str(item["_id"]),
+            "title": item.get("title", ""),
+            "category": item.get("category", "Other"),
+            "year": item.get("year", ""),
+            "poster_url": item.get("poster_url", ""),
+            "description": item.get("description", ""),
+        } for item in docs],
+        "categories": sorted([c for c in categories if c]),
+    }
+
+
+@app.get("/api/title/{title_id}")
+async def api_title(title_id: str):
+    if not ObjectId.is_valid(title_id):
+        raise HTTPException(404, "Not found")
+    item = await titles.find_one({"_id": ObjectId(title_id), "active": {"$ne": False}})
+    if not item:
+        raise HTTPException(404, "Not found")
+    return {
+        "id": str(item["_id"]),
+        "title": item.get("title", ""),
+        "category": item.get("category", "Other"),
+        "year": item.get("year", ""),
+        "poster_url": item.get("poster_url", ""),
+        "description": item.get("description", ""),
+        "variants": [{
+            "id": v.get("id", ""),
+            "quality": v.get("quality", "Original"),
+            "file_name": v.get("file_name", "File"),
+        } for v in item.get("variants", [])],
+        "download_delivery_enabled": False,
+    }
+
+
+@app.post("/api/telegram/verify")
+async def api_telegram_verify(request: Request):
+    payload = await request.json()
+    user = verify_telegram_init_data(str(payload.get("initData", "")))
+    return {"ok": True, "user": {
+        "id": user.get("id"),
+        "first_name": user.get("first_name", ""),
+        "username": user.get("username", ""),
+        "photo_url": user.get("photo_url", ""),
+    }}
 
 @app.get("/health")
 async def health():
