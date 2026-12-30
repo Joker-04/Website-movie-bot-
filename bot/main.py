@@ -158,14 +158,15 @@ async def choose_match(update, context):
     date = item.get("release_date") or item.get("first_air_date") or ""
     poster = IMAGE + item["poster_path"] if item.get("poster_path") else ""
     season, episode = guess_episode(pending["file_name"])
-    if media_type == "tv" and (season is None or episode is None):
-        context.user_data["awaiting_episode"] = {"item": item, "season": None, "episode": None}
+    if media_type == "tv":
+        context.user_data["awaiting_episode"] = {"item": item}
+        suggestion = f" I detected S{season:02d}E{episode:02d}; send that to confirm or enter the correct episode." if season is not None else ""
         await query.message.reply_text(
-            f"Selected series: {name} ({date[:4] or 'year unknown'}).\n"
-            "Now send the season and episode in this format: S01E02"
+            f"Selected series: {name} ({date[:4] or 'year unknown'}).\\n"
+            "Confirm the season and episode by sending S01E02." + suggestion
         )
         return
-    await publish_selected(query.message, context, item, season, episode)
+    await publish_selected(query.message, context, item)
 
 
 async def publish_selected(message, context, item, season=None, episode=None):
