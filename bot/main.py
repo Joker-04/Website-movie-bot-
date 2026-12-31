@@ -39,6 +39,9 @@ async def help_command(update, context):
         await update.effective_message.reply_text(
             "Send a video/document to upload. I'll search IMDb first, then TMDB, TVmaze and OMDb for titles and posters.\n"
             "/stats - catalogue statistics\n/cancel - cancel pending upload\n"
+            "/index - scan existing video files in the storage channel\n"
+            "/index_status - show scan progress\n/index_pause - pause scan\n"
+            "/index_resume - resume scan\n/index_review - list uncertain matches\n"
             "For TV episodes, confirm the series, then season and episode."
         )
 
