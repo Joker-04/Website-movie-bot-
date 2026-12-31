@@ -34,7 +34,7 @@ async def start(update, context):
 async def help_command(update, context):
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Send a video/document to upload. I'll find matching TMDB titles and posters for your approval.\n"
+            "Send a video/document to upload. I'll search IMDb first, then TMDB, TVmaze and OMDb for titles and posters.\n"
             "/stats - catalogue statistics\n/cancel - cancel pending upload\n"
             "For TV episodes, confirm the series, then season and episode."
         )
@@ -247,6 +247,14 @@ async def omdb_search(query):
 
 
 async def search_metadata(query, year=None):
+    # IMDb Scraper is the preferred provider; use the others as fallbacks.
+    for candidate in title_search_variants(query):
+        try:
+            matches = await imdb_scraper_search(candidate, year)
+            if matches:
+                return matches, "IMDb"
+        except Exception:
+            log.exception("IMDb Scraper search failed for %r", candidate)
     for candidate in title_search_variants(query):
         try:
             matches = await tmdb_search(candidate, year)
@@ -256,13 +264,6 @@ async def search_metadata(query, year=None):
                 return matches, "TMDB"
         except Exception:
             log.exception("TMDB search failed for %r", candidate)
-    for candidate in title_search_variants(query):
-        try:
-            matches = await imdb_scraper_search(candidate, year)
-            if matches:
-                return matches, "IMDb"
-        except Exception:
-            log.exception("IMDb Scraper search failed for %r", candidate)
     for candidate in title_search_variants(query):
         try:
             matches = await tvmaze_search(candidate)
@@ -277,7 +278,7 @@ async def search_metadata(query, year=None):
                 return matches, "OMDb"
         except Exception:
             log.exception("OMDb search failed for %r", candidate)
-    return [], "TMDB / TVmaze / OMDb"
+    return [], "IMDb / TMDB / TVmaze / OMDb"
 
 
 async def save_media(update, context):
@@ -313,7 +314,7 @@ async def save_media(update, context):
         matches, provider = await search_metadata(query, year)
         if not matches:
             return await msg.reply_text(
-                f'File copied to storage, but no match was found for "{query}" on TMDB, IMDb Scraper, TVmaze, or OMDb. '
+                f'File copied to storage, but no match was found for "{query}" on IMDb Scraper, TMDB, TVmaze, or OMDb. '
                 "Try a cleaner filename. Manual title entry is disabled."
             )
         context.user_data["tmdb_matches"] = matches
