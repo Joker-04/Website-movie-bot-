@@ -74,6 +74,13 @@ def guess_episode(name):
 
 
 def clean_filename_for_tmdb(filename):
+    # Remove known uploader/channel labels that are not part of the movie title.
+    filename = re.sub(
+        r"^\s*(?:Clipmate\s*Movies|ClipmateMovies|Clipmate|Movies4u|Movies\s*Hub)\s*[-_.:|]*\s*",
+        "",
+        filename,
+        flags=re.I,
+    )
     # Keep the release year for provider filtering, but remove it from the search title.
     name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm|mpeg|mpg|ts)$", "", filename, flags=re.I)
     year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
@@ -155,6 +162,10 @@ def title_search_variants(query):
     cleaned = re.sub(r"\b(DD|DUB|DUBBED|ORG|ORIGINAL|HQ|HDTC|HDCAM|CAMRIP|TC|TS)\b", " ", query, flags=re.I)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-_")
     candidates = [cleaned, re.sub(r"\b(OPEN\s+WORLD)\b", " ", cleaned, flags=re.I)]
+    # Try trailing title words when a filename contains an unknown uploader label.
+    words_for_suffix = re.sub(r"\s+", " ", cleaned).strip().split()
+    if len(words_for_suffix) > 1:
+        candidates.extend(" ".join(words_for_suffix[n:]) for n in range(1, min(3, len(words_for_suffix))))
     # If a filename still contains descriptive release text, try progressively shorter
     # leading title phrases. Results are still presented for manual confirmation.
     words = re.sub(r"\s+", " ", candidates[-1]).strip().split()
