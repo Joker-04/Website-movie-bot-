@@ -91,7 +91,7 @@ def clean_filename_for_tmdb(filename):
         r"x264|x265|h264|h265|hevc|av1|"
         r"hdrip|webrip|web.?dl|web.?rip|bluray|blu.?ray|brrip|dvdrip|"
         r"aac|dts|ddp?\d?(?:\.\d)?|ac3|esubs?|subs?|"
-        r"proper|repack|rerip|limited|extended|"
+        r"proper|repack|rerip|limited|extended|hq|hdtc|hdcam|hdcamrip|camrip|tc|ts|"
         r"bollywood|hollywood|hindi|english|tamil|telugu|malayalam|kannada|"
         r"dual.?audio|multi.?audio|dubbed|dub|org|original|"
         r"movie|film|web.?series|series|season|episode|"
@@ -150,9 +150,18 @@ async def tmdb_search(query, year=None):
 
 
 def title_search_variants(query):
+    """Create conservative fallback queries from noisy release filenames."""
     variants = []
-    for candidate in (query, re.sub(r"\b(DD|DUB|DUBBED|ORG|ORIGINAL)\b", " ", query, flags=re.I)):
-        candidate = re.sub(r"\s+", " ", candidate).strip()
+    cleaned = re.sub(r"\b(DD|DUB|DUBBED|ORG|ORIGINAL|HQ|HDTC|HDCAM|CAMRIP|TC|TS)\b", " ", query, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-_")
+    candidates = [cleaned, re.sub(r"\b(OPEN\s+WORLD)\b", " ", cleaned, flags=re.I)]
+    # If a filename still contains descriptive release text, try progressively shorter
+    # leading title phrases. Results are still presented for manual confirmation.
+    words = re.sub(r"\s+", " ", candidates[-1]).strip().split()
+    if len(words) > 1:
+        candidates.extend(" ".join(words[:n]) for n in range(len(words) - 1, 0, -1))
+    for candidate in candidates:
+        candidate = re.sub(r"\s+", " ", candidate).strip(" .-_")
         if candidate and candidate.casefold() not in {v.casefold() for v in variants}:
             variants.append(candidate)
     return variants
@@ -304,7 +313,7 @@ async def save_media(update, context):
         matches, provider = await search_metadata(query, year)
         if not matches:
             return await msg.reply_text(
-                f'File copied to storage, but no match was found for "{query}" on TMDB, IMDb, TVmaze, or OMDb. '
+                f'File copied to storage, but no match was found for "{query}" on TMDB, IMDb Scraper, TVmaze, or OMDb. '
                 "Try a cleaner filename. Manual title entry is disabled."
             )
         context.user_data["tmdb_matches"] = matches
