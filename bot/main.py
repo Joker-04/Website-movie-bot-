@@ -90,7 +90,7 @@ def clean_filename_for_tmdb(filename):
         r"2160p|1080p|720p|480p|360p|4k|8k|"
         r"x264|x265|h264|h265|hevc|av1|"
         r"hdrip|webrip|web.?dl|web.?rip|bluray|blu.?ray|brrip|dvdrip|"
-        r"aac|dts|ddp?\\d?(?:\\.\\d)?|ac3|esubs?|subs?|"
+        r"aac|dts|ddp?\d?(?:\.\d)?|ac3|esubs?|subs?|"
         r"proper|repack|rerip|limited|extended|"
         r"bollywood|hollywood|hindi|english|tamil|telugu|malayalam|kannada|"
         r"dual.?audio|multi.?audio|dubbed|dub|org|original|"
