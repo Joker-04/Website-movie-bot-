@@ -7,7 +7,10 @@ from urllib.parse import parse_qsl
 from secrets import compare_digest
 from fastapi import FastAPI, Request, HTTPException, Depends, Form
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import RedirectResponse, HTMLResponse
+from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from bson import ObjectId
@@ -16,6 +19,7 @@ from app.database import titles, download_events
 from bot.main import start_bot, stop_bot
 
 security = HTTPBasic()
+download_client = None
 
 def require_admin(credentials: HTTPBasicCredentials = Depends(security)):
     user_ok = compare_digest(credentials.username, settings.admin_username)
@@ -30,9 +34,16 @@ async def lifespan(app):
     await titles.create_index("category")
     await download_events.create_index("created_at")
     await start_bot()
+    global download_client
+    if settings.telegram_api_id and settings.telegram_api_hash and settings.bot_token:
+        download_client = TelegramClient(StringSession(), settings.telegram_api_id, settings.telegram_api_hash)
+        await download_client.start(bot_token=settings.bot_token)
     try:
         yield
     finally:
+        if download_client and download_client.is_connected():
+            await download_client.disconnect()
+        download_client = None
         await stop_bot()
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan)
@@ -154,7 +165,7 @@ async def api_title(title_id: str):
             "quality": v.get("quality", "Original"),
             "file_name": v.get("file_name", "File"),
         } for v in item.get("variants", [])],
-        "download_delivery_enabled": False,
+        "download_delivery_enabled": True,
     }
 
 
@@ -183,5 +194,40 @@ async def download(title_id: str, variant_id: str):
     variant = next((v for v in item.get("variants", []) if v.get("id") == variant_id), None)
     if not variant:
         raise HTTPException(404, "Download option not found")
-    # Secure Telegram file delivery is a separate integration step.
-    raise HTTPException(501, "Telegram download delivery is not configured yet.")
+    if not download_client or not download_client.is_connected():
+        raise HTTPException(503, "Telegram download is not configured. Set TELEGRAM_API_ID and TELEGRAM_API_HASH in Koyeb.")
+    storage_chat_id = variant.get("storage_chat_id")
+    storage_message_id = variant.get("storage_message_id")
+    if not storage_chat_id or not storage_message_id:
+        raise HTTPException(404, "Telegram storage reference is missing for this file.")
+    try:
+        message = await download_client.get_messages(int(storage_chat_id), ids=int(storage_message_id))
+        if not message or not message.media:
+            raise HTTPException(404, "File not found in Telegram storage channel.")
+        file_info = message.file
+        filename = (variant.get("file_name") or (file_info.name if file_info else None) or "MovieEra-download.bin")
+        filename = filename.replace("\r", "").replace("\n", "").replace('"', "'")
+        size = file_info.size if file_info else None
+        async def file_stream():
+            async for chunk in download_client.iter_download(message.media, request_size=512 * 1024):
+                yield chunk
+        headers = {
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Accel-Buffering": "no",
+        }
+        if size:
+            headers["Content-Length"] = str(size)
+        await download_events.insert_one({
+            "title_id": str(item["_id"]), "title": item.get("title", ""),
+            "variant_id": variant_id, "file_name": filename,
+            "created_at": datetime.now(timezone.utc),
+        })
+        return StreamingResponse(file_stream(), media_type="application/octet-stream", headers=headers)
+    except HTTPException:
+        raise
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Telegram file delivery failed")
+        raise HTTPException(502, "Telegram could not deliver this file. Check storage channel permissions and Koyeb logs.")
