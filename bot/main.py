@@ -89,10 +89,13 @@ def clean_filename_for_tmdb(filename):
         r"movie|film|web.?series|series|season|episode)\b",
         " ", name, flags=re.I
     )
+    # Remove common trailing release/source tags, e.g. "Raymo DD".
+    name = re.sub(r"\b(DD|DUB|DUBBED|ORG|PROPER|REPACK|NF|AMZN|DSNP|HDR|SDR)\b$", " ", name, flags=re.I)
     name = re.sub(r"\b\d{1,3}\b", " ", name)
     name = re.sub(r"[._]+", " ", name)
     name = re.sub(r"\s+", " ", name).strip(" -_")
     return name, year
+
 
 
 async def tmdb_search(query, year=None):
@@ -133,6 +136,80 @@ async def tmdb_search(query, year=None):
     return combined[:6]
 
 
+def title_search_variants(query):
+    variants = []
+    for candidate in (query, re.sub(r"\b(DD|DUB|DUBBED|ORG|ORIGINAL)\b", " ", query, flags=re.I)):
+        candidate = re.sub(r"\s+", " ", candidate).strip()
+        if candidate and candidate.casefold() not in {v.casefold() for v in variants}:
+            variants.append(candidate)
+    return variants
+
+
+async def tvmaze_search(query):
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get("https://api.tvmaze.com/search/shows", params={"q": query})
+        response.raise_for_status()
+        results = []
+        for row in response.json()[:6]:
+            show = row.get("show") or {}
+            image = show.get("image") or {}
+            results.append({
+                "provider": "TVmaze", "id": show.get("id"), "media_type": "tv",
+                "name": show.get("name") or query, "first_air_date": show.get("premiered") or "",
+                "overview": re.sub(r"<[^>]+>", "", show.get("summary") or ""),
+                "poster_url": image.get("original") or image.get("medium") or "",
+                "external_id": (show.get("externals") or {}).get("imdb"),
+            })
+        return results
+
+
+async def omdb_search(query):
+    if not settings.omdb_api_key:
+        return []
+    async with httpx.AsyncClient(timeout=20) as client:
+        for kind in ("movie", "series"):
+            response = await client.get("https://www.omdbapi.com/", params={"apikey": settings.omdb_api_key, "s": query, "type": kind})
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("Response") == "True":
+                return [{
+                    "provider": "OMDb", "id": item.get("imdbID"), "external_id": item.get("imdbID"),
+                    "media_type": "tv" if item.get("Type") == "series" else "movie",
+                    "title": item.get("Title"), "name": item.get("Title"),
+                    "release_date": (item.get("Year") or "")[:4], "first_air_date": (item.get("Year") or "")[:4],
+                    "overview": "Metadata supplied by OMDb.",
+                    "poster_url": item.get("Poster") if item.get("Poster") not in (None, "N/A") else "",
+                } for item in payload.get("Search", [])[:6]]
+    return []
+
+
+async def search_metadata(query, year=None):
+    for candidate in title_search_variants(query):
+        try:
+            matches = await tmdb_search(candidate, year)
+            if matches:
+                for item in matches:
+                    item["provider"] = "TMDB"
+                return matches, "TMDB"
+        except Exception:
+            log.exception("TMDB search failed for %r", candidate)
+    for candidate in title_search_variants(query):
+        try:
+            matches = await tvmaze_search(candidate)
+            if matches:
+                return matches, "TVmaze"
+        except Exception:
+            log.exception("TVmaze search failed for %r", candidate)
+    for candidate in title_search_variants(query):
+        try:
+            matches = await omdb_search(candidate)
+            if matches:
+                return matches, "OMDb"
+        except Exception:
+            log.exception("OMDb search failed for %r", candidate)
+    return [], "TMDB / TVmaze / OMDb"
+
+
 async def save_media(update, context):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
     if not msg or not user or not chat:
@@ -163,23 +240,17 @@ async def save_media(update, context):
                 "File copied to storage, but its filename does not contain a searchable title. "
                 "Please upload a file with the movie or series name in its filename."
             )
-        try:
-            matches = await tmdb_search(query, year)
-        except Exception:
-            log.exception("TMDB search failed")
-            return await msg.reply_text(
-                "File copied to storage, but TMDB could not be reached. "
-                "Please try again later. Manual title entry is disabled."
-            )
+        matches, provider = await search_metadata(query, year)
         if not matches:
             return await msg.reply_text(
-                f'File copied to storage, but TMDB found no match for "{query}". '
-                "Please check the filename and upload it again. Manual title entry is disabled."
+                f'File copied to storage, but no match was found for "{query}" on TMDB, TVmaze, or OMDb. '
+                "Try a cleaner filename. Manual title entry is disabled."
             )
         context.user_data["tmdb_matches"] = matches
         context.user_data["tmdb_match_index"] = 0
+        context.user_data["match_provider"] = provider
         await msg.reply_text(
-            f'TMDB found {len(matches)} possible matches for "{query}". '
+            f'{provider} found {len(matches)} possible matches for "{query}". '
             "Review one result at a time below."
         )
         await show_tmdb_match(msg, context, 0)
@@ -199,28 +270,31 @@ async def show_tmdb_match(message, context, index, edit=False):
     year = date[:4] or "year unknown"
     label = "Movie" if media_type == "movie" else "TV Series"
     overview = (item.get("overview") or "No description available.")[:650]
+    provider = item.get("provider", "TMDB")
+    identifier = item.get("id") or item.get("external_id") or "N/A"
     caption = (
-        f"Match {index + 1} of {len(matches)}\\n"
-        f"{title} ({year})\\n{label} · TMDB ID {item['id']}\\n\\n{overview}"
+        f"Match {index + 1} of {len(matches)}\n"
+        f"{title} ({year})\n{label} · {provider} ID {identifier}\n\n{overview}"
     )
     buttons = [[InlineKeyboardButton("Confirm this match", callback_data=f"tmdb:confirm:{index}")]]
     if index + 1 < len(matches):
         buttons[0].append(InlineKeyboardButton("Next match ➡️", callback_data=f"tmdb:next:{index + 1}"))
     keyboard = InlineKeyboardMarkup(buttons)
     poster = item.get("poster_path")
+    poster_url = item.get("poster_url") or ((IMAGE + poster) if poster else "")
     if edit:
         if getattr(message, "photo", None):
-            if poster:
+            if poster_url:
                 await message.edit_media(
-                    media=InputMediaPhoto(media=IMAGE + poster, caption=caption),
+                    media=InputMediaPhoto(media=poster_url, caption=caption),
                     reply_markup=keyboard,
                 )
             else:
                 await message.edit_caption(caption=caption, reply_markup=keyboard)
         else:
             await message.edit_text(caption, reply_markup=keyboard)
-    elif poster:
-        await message.reply_photo(photo=IMAGE + poster, caption=caption, reply_markup=keyboard)
+    elif poster_url:
+        await message.reply_photo(photo=poster_url, caption=caption, reply_markup=keyboard)
     else:
         await message.reply_text(caption, reply_markup=keyboard)
 
@@ -258,7 +332,8 @@ async def publish_selected(message, context, item, season=None, episode=None):
     media_type = item.get("media_type")
     name = item.get("title") if media_type == "movie" else item.get("name")
     date = item.get("release_date") or item.get("first_air_date") or ""
-    tmdb_id = int(item["id"])
+    provider = item.get("provider", "TMDB")
+    tmdb_id = int(item["id"]) if provider == "TMDB" and str(item.get("id", "")).isdigit() else None
     category = "Movie" if media_type == "movie" else "TV Series"
     now = datetime.now(timezone.utc)
     variant = {
@@ -270,11 +345,12 @@ async def publish_selected(message, context, item, season=None, episode=None):
     }
     values = {
         "title": name, "category": category, "year": date[:4],
-        "poster_url": (IMAGE + item["poster_path"]) if item.get("poster_path") else "",
-        "description": item.get("overview", ""), "tmdb_id": tmdb_id,
-        "tmdb_type": media_type, "active": True, "updated_at": now,
+        "poster_url": item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
+        "description": item.get("overview", ""), "provider": provider,
+        "external_id": item.get("external_id") or (str(item.get("id")) if provider != "TMDB" and item.get("id") else None),
+        "tmdb_id": tmdb_id, "tmdb_type": media_type, "active": True, "updated_at": now,
     }
-    existing = await titles.find_one({"tmdb_id": tmdb_id, "active": {"$ne": False}})
+    existing = await titles.find_one({"tmdb_id": tmdb_id, "active": {"$ne": False}}) if tmdb_id else None
     if existing:
         await titles.update_one({"_id": existing["_id"]}, {"$push": {"variants": variant}, "$set": values})
         result = f"Added {pending['quality']} file to existing {category}: {name}."
