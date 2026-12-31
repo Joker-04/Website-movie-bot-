@@ -74,28 +74,40 @@ def guess_episode(name):
 
 
 def clean_filename_for_tmdb(filename):
-    name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm)$", "", filename, flags=re.I)
+    # Keep the release year for provider filtering, but remove it from the search title.
+    name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm|mpeg|mpg|ts)$", "", filename, flags=re.I)
     year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
     year = year_match.group(1) if year_match else None
-    # Remove season/episode markers before removing other numbers, keeping the series title intact.
-    name = re.sub(r"\bS\d{1,2}(?:\s*E\d{1,3})?\b", " ", name, flags=re.I)
-    name = re.sub(r"\bSeason[ ._-]*\d{1,2}(?:[ ._-]*Episode[ ._-]*\d{1,3})?\b", " ", name, flags=re.I)
-    name = re.sub(r"\[[^]]*\]|\([^)]*\)", " ", name)
-    name = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", name)
-    name = re.sub(
-        r"\b(2160p|1080p|720p|480p|360p|4k|x264|x265|hevc|h264|h265|"
-        r"hdrip|webrip|web.?dl|bluray|blu.?ray|aac|dts|esubs?|proper|repack|"
-        r"bollywood|hollywood|hindi|english|dual.?audio|multi.?audio|"
-        r"movie|film|web.?series|series|season|episode)\b",
-        " ", name, flags=re.I
-    )
-    # Remove common trailing release/source tags, e.g. "Raymo DD".
-    name = re.sub(r"\b(DD|DUB|DUBBED|ORG|PROPER|REPACK|NF|AMZN|DSNP|HDR|SDR)\b$", " ", name, flags=re.I)
-    name = re.sub(r"\b\d{1,3}\b", " ", name)
-    name = re.sub(r"[._]+", " ", name)
-    name = re.sub(r"\s+", " ", name).strip(" -_")
-    return name, year
 
+    # Remove season / episode markers before general number cleanup.
+    name = re.sub(r"\bS\d{1,2}(?:\s*E\d{1,3})?\b", " ", name, flags=re.I)
+    name = re.sub(r"\bSeason\s*\d{1,2}(?:\s*Episode\s*\d{1,3})?\b", " ", name, flags=re.I)
+    name = re.sub(r"\b\d{1,2}x\d{1,3}\b", " ", name, flags=re.I)
+
+    # Remove bracketed release notes and common quality, source, language and codec tags.
+    name = re.sub(r"\[[^]]*\]|\([^)]*\)", " ", name)
+    tags = (
+        r"2160p|1080p|720p|480p|360p|4k|8k|"
+        r"x264|x265|h264|h265|hevc|av1|"
+        r"hdrip|webrip|web.?dl|web.?rip|bluray|blu.?ray|brrip|dvdrip|"
+        r"aac|dts|ddp?\d?(?:\.\d)?|ac3|esubs?|subs?|"
+        r"proper|repack|rerip|limited|extended|"
+        r"bollywood|hollywood|hindi|english|tamil|telugu|malayalam|kannada|"
+        r"dual.?audio|multi.?audio|dubbed|dub|org|original|"
+        r"movie|film|web.?series|series|season|episode|"
+        r"nf|amzn|dsnp|amazon|netflix|"
+        r"dd"
+    )
+    name = re.sub(rf"\b(?:{tags})\b", " ", name, flags=re.I)
+    if year:
+        name = re.sub(rf"\b{re.escape(year)}\b", " ", name)
+
+    # Treat punctuation and release separators (including @, dots, bullets and +) as spaces.
+    name = re.sub(r"[^A-Za-z0-9]+", " ", name)
+    # Remove standalone release numbers / resolution fragments.
+    name = re.sub(r"\b\d+\b", " ", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name, year
 
 
 async def tmdb_search(query, year=None):
