@@ -11,6 +11,7 @@ class Settings:
     telegram_api_hash = os.getenv("TELEGRAM_API_HASH", "")
     mini_app_url = os.getenv("MINI_APP_URL", "")
     tmdb_api_key = os.getenv("TMDB_API_KEY", "")
+    imdb_scraper_url = os.getenv("IMDB_SCRAPER_URL", "").rstrip("/")
     omdb_api_key = os.getenv("OMDB_API_KEY", "")
     storage_channel_id = os.getenv("STORAGE_CHANNEL_ID", "")
     admin_ids = {int(x.strip()) for x in os.getenv("BOT_ADMIN_IDS", "").split(",") if x.strip()}
