@@ -3,13 +3,15 @@ import re
 from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from uuid import uuid4
+import asyncio
+from types import SimpleNamespace
 
 import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, WebAppInfo
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from app.config import settings
-from app.database import titles
+from app.database import titles, index_state, index_reviews
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -513,6 +515,263 @@ async def publish_selected(message, context, item, season=None, episode=None):
     await message.reply_text(result + "\nPoster and metadata are now available on the website and Mini App catalogue.")
 
 
+# Bulk indexing scans historical messages through the authorized Telethon user session.
+bulk_task = None
+bulk_resume_event = asyncio.Event()
+bulk_resume_event.set()
+
+
+def get_bulk_telegram_client():
+    import sys
+    main_module = sys.modules.get("app.main")
+    client = getattr(main_module, "download_client", None) if main_module else None
+    if not client or not client.is_connected() or not client.is_user_authorized():
+        return None
+    return client
+
+
+async def bulk_status():
+    return await index_state.find_one({"_id": "storage_bulk_index"}) or {
+        "_id": "storage_bulk_index", "status": "not_started",
+        "scanned": 0, "published": 0, "duplicates": 0, "review": 0, "skipped": 0,
+        "last_message_id": 0,
+    }
+
+
+async def publish_bulk_variant(message, filename, item, chat_id):
+    season, episode = guess_episode(filename)
+    media_type = item.get("media_type")
+    name = item.get("title") if media_type == "movie" else item.get("name")
+    date = item.get("release_date") or item.get("first_air_date") or ""
+    provider = item.get("provider", "TMDB")
+    tmdb_id = int(item["id"]) if provider == "TMDB" and str(item.get("id", "")).isdigit() else None
+    category = "Movie" if media_type == "movie" else "TV Series"
+    now = datetime.now(timezone.utc)
+    document = getattr(message, "document", None)
+    file_id = str(getattr(document, "id", "") or "")
+    variant = {
+        "id": str(uuid4()), "quality": guess_quality(filename), "file_name": filename,
+        "storage_chat_id": int(chat_id), "storage_message_id": int(message.id),
+        "telegram_file_id": file_id, "file_unique_id": file_id,
+        "season": season, "episode": episode, "created_at": now,
+    }
+    values = {
+        "title": name, "category": category, "year": date[:4],
+        "poster_url": item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
+        "description": item.get("overview", ""), "provider": provider,
+        "external_id": item.get("external_id") or (str(item.get("id")) if provider != "TMDB" and item.get("id") else None),
+        "tmdb_id": tmdb_id, "tmdb_type": media_type, "active": True, "updated_at": now,
+    }
+    if tmdb_id:
+        existing = await titles.find_one({"tmdb_id": tmdb_id, "active": {"$ne": False}})
+    elif values.get("external_id"):
+        existing = await titles.find_one({"provider": provider, "external_id": values["external_id"], "active": {"$ne": False}})
+    else:
+        existing = None
+    if existing:
+        await titles.update_one(
+            {"_id": existing["_id"], "variants.storage_message_id": {"$ne": int(message.id)}},
+            {"$push": {"variants": variant}, "$set": values},
+        )
+    else:
+        values.update({"variants": [variant], "created_at": now, "source": "telegram"})
+        await titles.insert_one(values)
+
+
+async def run_bulk_index(chat_id, status_message):
+    global bulk_task
+    client = get_bulk_telegram_client()
+    if not client:
+        await status_message.reply_text(
+            "Bulk indexing needs an authorized TELEGRAM_SESSION_STRING in Koyeb. "
+            "The user account for that session must be a member of the storage channel."
+        )
+        return
+    state = await bulk_status()
+    last_id = int(state.get("last_message_id", 0) or 0)
+    await index_state.update_one(
+        {"_id": "storage_bulk_index"},
+        {"$set": {"status": "running", "started_at": datetime.now(timezone.utc), "error": ""}},
+        upsert=True,
+    )
+    try:
+        async for message in client.iter_messages(int(chat_id), min_id=last_id, reverse=True):
+            await bulk_resume_event.wait()
+            if not message or not getattr(message, "document", None):
+                await index_state.update_one(
+                    {"_id": "storage_bulk_index"},
+                    {"$set": {"last_message_id": int(getattr(message, "id", last_id) or last_id)},
+                     "$inc": {"scanned": 1, "skipped": 1}},
+                    upsert=True,
+                )
+                continue
+            message_id = int(message.id)
+            already_indexed = await titles.find_one({
+                "variants.storage_chat_id": int(chat_id),
+                "variants.storage_message_id": message_id,
+            }, {"_id": 1})
+            already_reviewed = await index_reviews.find_one(
+                {"storage_chat_id": int(chat_id), "storage_message_id": message_id},
+                {"_id": 1},
+            )
+            if already_indexed or already_reviewed:
+                await index_state.update_one(
+                    {"_id": "storage_bulk_index"},
+                    {"$set": {"last_message_id": message_id}, "$inc": {"scanned": 1, "duplicates": 1}},
+                    upsert=True,
+                )
+                continue
+            filename = (getattr(message.file, "name", None) if message.file else None) or f"telegram-file-{message_id}"
+            query, year = clean_filename_for_tmdb(filename)
+            if not query:
+                await index_reviews.insert_one({
+                    "storage_chat_id": int(chat_id), "storage_message_id": message_id,
+                    "file_name": filename, "reason": "No searchable title in filename",
+                    "matches": [], "status": "pending", "created_at": datetime.now(timezone.utc),
+                })
+                await index_state.update_one(
+                    {"_id": "storage_bulk_index"},
+                    {"$set": {"last_message_id": message_id}, "$inc": {"scanned": 1, "review": 1}},
+                    upsert=True,
+                )
+                continue
+            matches, provider = await search_metadata(query, year)
+            best = get_confident_metadata_match(query, matches)
+            if best:
+                await publish_bulk_variant(message, filename, best, chat_id)
+                await index_state.update_one(
+                    {"_id": "storage_bulk_index"},
+                    {"$set": {"last_message_id": message_id}, "$inc": {"scanned": 1, "published": 1}},
+                    upsert=True,
+                )
+            else:
+                await index_reviews.insert_one({
+                    "storage_chat_id": int(chat_id), "storage_message_id": message_id,
+                    "file_name": filename, "query": query, "provider": provider,
+                    "matches": matches[:6], "reason": "No unique high-confidence match with poster",
+                    "status": "pending", "created_at": datetime.now(timezone.utc),
+                })
+                await index_state.update_one(
+                    {"_id": "storage_bulk_index"},
+                    {"$set": {"last_message_id": message_id}, "$inc": {"scanned": 1, "review": 1}},
+                    upsert=True,
+                )
+            await asyncio.sleep(0.35)
+        await index_state.update_one(
+            {"_id": "storage_bulk_index"},
+            {"$set": {"status": "completed", "completed_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        await status_message.reply_text("Bulk indexing scan completed. Use /index_status to see totals and /index_review to see uncertain matches.")
+    except asyncio.CancelledError:
+        await index_state.update_one({"_id": "storage_bulk_index"}, {"$set": {"status": "paused"}} , upsert=True)
+        raise
+    except Exception as exc:
+        log.exception("Bulk indexing failed")
+        await index_state.update_one(
+            {"_id": "storage_bulk_index"},
+            {"$set": {"status": "failed", "error": str(exc)[:500]}},
+            upsert=True,
+        )
+        await status_message.reply_text(f"Bulk indexing stopped because of an error: {str(exc)[:300]}")
+    finally:
+        bulk_task = None
+
+
+async def index_command(update, context):
+    global bulk_task
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    if not settings.storage_channel_id:
+        return await msg.reply_text("Set STORAGE_CHANNEL_ID in Koyeb first.")
+    if bulk_task and not bulk_task.done():
+        return await msg.reply_text("A bulk indexing scan is already running. Use /index_status.")
+    client = get_bulk_telegram_client()
+    if not client:
+        return await msg.reply_text(
+            "Bulk indexing requires an authorized TELEGRAM_SESSION_STRING in Koyeb. "
+            "Adding the bot as a channel admin alone cannot read the full channel history."
+        )
+    bulk_resume_event.set()
+    status_message = await msg.reply_text("Starting bulk indexing of the storage channel. I'll scan oldest to newest.")
+    bulk_task = asyncio.create_task(run_bulk_index(settings.storage_channel_id, status_message))
+
+
+async def index_status_command(update, context):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    state = await bulk_status()
+    pending = await index_reviews.count_documents({"status": "pending"})
+    await msg.reply_text(
+        f"Bulk index status: {state.get('status', 'not_started')}\n"
+        f"Scanned: {state.get('scanned', 0)}\n"
+        f"Published files: {state.get('published', 0)}\n"
+        f"Duplicates skipped: {state.get('duplicates', 0)}\n"
+        f"Needs review: {pending}\nSkipped: {state.get('skipped', 0)}\n"
+        f"Last storage message ID: {state.get('last_message_id', 0)}"
+        + (f"\nError: {state.get('error')}" if state.get("error") else "")
+    )
+
+
+async def index_pause_command(update, context):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    if not bulk_task or bulk_task.done():
+        return await msg.reply_text("No bulk indexing scan is currently running.")
+    bulk_resume_event.clear()
+    await index_state.update_one({"_id": "storage_bulk_index"}, {"$set": {"status": "paused"}}, upsert=True)
+    await msg.reply_text("Bulk indexing will pause after the current file finishes.")
+
+
+async def index_resume_command(update, context):
+    global bulk_task
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    if bulk_task and not bulk_task.done():
+        bulk_resume_event.set()
+        await index_state.update_one({"_id": "storage_bulk_index"}, {"$set": {"status": "running"}}, upsert=True)
+        return await msg.reply_text("Bulk indexing resumed.")
+    state = await bulk_status()
+    if state.get("status") not in ("paused", "failed", "running"):
+        return await msg.reply_text("There is no unfinished scan. Use /index to start a new scan.")
+    bulk_resume_event.set()
+    status_message = await msg.reply_text("Resuming bulk indexing from the last saved storage message.")
+    bulk_task = asyncio.create_task(run_bulk_index(settings.storage_channel_id, status_message))
+
+
+async def index_review_command(update, context):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    cursor = index_reviews.find({"status": "pending"}).sort("created_at", 1).limit(10)
+    rows = await cursor.to_list(10)
+    if not rows:
+        return await msg.reply_text("No files are waiting for metadata review.")
+    lines = ["Files needing review (first 10):"]
+    for row in rows:
+        options = row.get("matches") or []
+        names = [
+            (item.get("title") if item.get("media_type") == "movie" else item.get("name")) or "Unknown"
+            for item in options[:3]
+        ]
+        lines.append(f"\n• {row.get('file_name')}\n  Suggestions: {', '.join(names) if names else 'No metadata match'}")
+    await msg.reply_text("\n".join(lines)[:4000])
+
+
 
 
 telegram_app = None
@@ -529,6 +788,11 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("stats", stats))
     telegram_app.add_handler(CommandHandler("cancel", cancel))
+    telegram_app.add_handler(CommandHandler("index", index_command))
+    telegram_app.add_handler(CommandHandler("index_status", index_status_command))
+    telegram_app.add_handler(CommandHandler("index_pause", index_pause_command))
+    telegram_app.add_handler(CommandHandler("index_resume", index_resume_command))
+    telegram_app.add_handler(CommandHandler("index_review", index_review_command))
     telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:(?:confirm|next|previous):\d+$"))
     telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
     await telegram_app.initialize()
