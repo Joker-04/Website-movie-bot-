@@ -70,16 +70,61 @@ def guess_episode(name):
     return (int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))) if m else (None, None)
 
 
-async def tmdb_search(query):
+def clean_filename_for_tmdb(filename):
+    name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm)$", "", filename, flags=re.I)
+    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
+    year = year_match.group(1) if year_match else None
+    name = re.sub(r"\[[^]]*\]|\([^)]*\)", " ", name)
+    name = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", name)
+    name = re.sub(
+        r"\b(2160p|1080p|720p|480p|360p|4k|x264|x265|hevc|h264|h265|"
+        r"hdrip|webrip|web.?dl|bluray|blu.?ray|aac|dts|esubs?|proper|repack|"
+        r"bollywood|hollywood|hindi|english|dual.?audio|multi.?audio|"
+        r"movie|film|web.?series|series|season|episode)\b",
+        " ", name, flags=re.I
+    )
+    name = re.sub(r"\b\d{1,3}\b", " ", name)
+    name = re.sub(r"[._]+", " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" -_")
+    return name, year
+
+
+async def tmdb_search(query, year=None):
     if not settings.tmdb_api_key:
         raise RuntimeError("TMDB_API_KEY is not configured in Koyeb.")
-    async with httpx.AsyncClient(timeout=20) as client:
-        response = await client.get(f"{TMDB}/search/multi", params={
-            "api_key": settings.tmdb_api_key, "query": query, "include_adult": "false"
-        })
-        response.raise_for_status()
-        data = response.json()
-    return [x for x in data.get("results", []) if x.get("media_type") in ("movie", "tv")][:6]
+    if not query:
+        return []
+    async with httpx.AsyncClient(timeout=25) as client:
+        requests = [
+            ("multi", {"query": query, "include_adult": "false"}),
+            ("movie", {"query": query, "include_adult": "false", **({"year": year} if year else {})}),
+            ("tv", {"query": query, "include_adult": "false", **({"first_air_date_year": year} if year else {})}),
+        ]
+        combined, seen = [], set()
+        for endpoint, params in requests:
+            response = await client.get(
+                f"{TMDB}/search/{endpoint}",
+                params={"api_key": settings.tmdb_api_key, **params},
+            )
+            response.raise_for_status()
+            for item in response.json().get("results", []):
+                media_type = item.get("media_type") or ("movie" if endpoint == "movie" else "tv" if endpoint == "tv" else None)
+                if media_type not in ("movie", "tv"):
+                    continue
+                key = (media_type, item.get("id"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                item["media_type"] = media_type
+                combined.append(item)
+    if year:
+        exact = [
+            item for item in combined
+            if (item.get("release_date") or item.get("first_air_date") or "").startswith(year)
+        ]
+        if exact:
+            combined = exact + [item for item in combined if item not in exact]
+    return combined[:6]
 
 
 async def save_media(update, context):
@@ -105,22 +150,31 @@ async def save_media(update, context):
             "quality": guess_quality(filename),
         }
         context.user_data["pending_media"] = pending
-        # Strip common release/quality tags while preserving the likely title and year.
-        query = re.sub(r"\[[^]]*\]|\([^)]*(?:1080p|720p|x26[45]|bluray|web.?dl)[^)]*\)", " ", filename, flags=re.I)
-        query = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm)$", " ", query, flags=re.I)
-        query = re.sub(r"\b(2160p|1080p|720p|480p|360p|x264|x265|hevc|h264|h265|hdrip|webrip|web.?dl|bluray|aac|dts|esubs|proper|repack)\b", " ", query, flags=re.I)
-        query = re.sub(r"[._]+", " ", query)
-        query = re.sub(r"\s+", " ", query).strip(" -_")
+        query, year = clean_filename_for_tmdb(filename)
         context.user_data["tmdb_matches"] = []
+        if not query:
+            return await msg.reply_text(
+                "File copied to storage, but its filename does not contain a searchable title. "
+                "Please upload a file with the movie or series name in its filename."
+            )
         try:
-            matches = await tmdb_search(query)
-        except Exception as exc:
+            matches = await tmdb_search(query, year)
+        except Exception:
             log.exception("TMDB search failed")
-            return await msg.reply_text(f"File copied to storage, but TMDB search failed: {exc}\nYou can enter metadata manually with /manual.")
+            return await msg.reply_text(
+                "File copied to storage, but TMDB could not be reached. "
+                "Please try again later. Manual title entry is disabled."
+            )
         if not matches:
-            return await msg.reply_text("File copied to storage, but no reliable TMDB match was found. Send a more specific title, or use /manual.")
+            return await msg.reply_text(
+                f'File copied to storage, but TMDB found no match for "{query}". '
+                "Please check the filename and upload it again. Manual title entry is disabled."
+            )
         context.user_data["tmdb_matches"] = matches
-        await msg.reply_text(f"File copied to storage. I found {len(matches)} possible matches for:\n{query}\nChoose the correct title below.")
+        await msg.reply_text(
+            f'File copied to storage. TMDB found {len(matches)} possible matches for "{query}".\n'
+            "Choose the correct poster and title to publish it on MovieEra."
+        )
         for idx, item in enumerate(matches):
             media_type = item.get("media_type")
             title = item.get("title") if media_type == "movie" else item.get("name")
@@ -158,15 +212,7 @@ async def choose_match(update, context):
     date = item.get("release_date") or item.get("first_air_date") or ""
     poster = IMAGE + item["poster_path"] if item.get("poster_path") else ""
     season, episode = guess_episode(pending["file_name"])
-    if media_type == "tv":
-        context.user_data["awaiting_episode"] = {"item": item}
-        suggestion = f" I detected S{season:02d}E{episode:02d}; send that to confirm or enter the correct episode." if season is not None else ""
-        await query.message.reply_text(
-            f"Selected series: {name} ({date[:4] or 'year unknown'}).\\n"
-            "Confirm the season and episode by sending S01E02." + suggestion
-        )
-        return
-    await publish_selected(query.message, context, item)
+    await publish_selected(query.message, context, item, season, episode)
 
 
 async def publish_selected(message, context, item, season=None, episode=None):
@@ -207,54 +253,6 @@ async def publish_selected(message, context, item, season=None, episode=None):
     await message.reply_text(result + "\nPoster and metadata are now available on the website and Mini App catalogue.")
 
 
-async def receive_episode(update, context):
-    msg, user = update.effective_message, update.effective_user
-    if not msg or not msg.text or not user or not is_admin(user.id):
-        return
-    pending = context.user_data.get("awaiting_episode")
-    if not pending:
-        return
-    match = re.search(r"(?:S(\d{1,2})\s*E(\d{1,3})|Season\s*(\d{1,2})\s*Episode\s*(\d{1,3}))", msg.text, re.I)
-    if not match:
-        return await msg.reply_text("Please send the season and episode like S01E02.")
-    season, episode = int(match.group(1) or match.group(3)), int(match.group(2) or match.group(4))
-    await publish_selected(msg, context, pending["item"], season, episode)
-
-
-async def manual(update, context):
-    msg, user = update.effective_message, update.effective_user
-    if not msg or not user or not is_admin(user.id):
-        return
-    if not context.user_data.get("pending_media"):
-        return await msg.reply_text("Send a media file first.")
-    context.user_data.pop("awaiting_episode", None)
-    await msg.reply_text("Manual fallback: send Title | Category | Year | Quality")
-
-
-async def save_manual_metadata(update, context):
-    msg, user = update.effective_message, update.effective_user
-    if not msg or not msg.text or not user or not is_admin(user.id):
-        return
-    pending = context.user_data.get("pending_media")
-    if not pending:
-        return
-    parts = [x.strip() for x in msg.text.split("|")]
-    if len(parts) < 4:
-        return
-    title, category, year, quality = parts[:4]
-    now = datetime.now(timezone.utc)
-    variant = {
-        "id": str(uuid4()), "quality": quality or pending["quality"], "file_name": pending["file_name"],
-        "storage_chat_id": int(settings.storage_channel_id), "storage_message_id": pending["channel_message_id"],
-        "telegram_file_id": pending["file_id"], "file_unique_id": pending["file_unique_id"], "created_at": now,
-    }
-    existing = await titles.find_one({"title": {"$regex": f"^{re.escape(title)}$", "$options": "i"}, "active": {"$ne": False}})
-    if existing:
-        await titles.update_one({"_id": existing["_id"]}, {"$push": {"variants": variant}, "$set": {"category": category, "year": year, "updated_at": now}})
-    else:
-        await titles.insert_one({"title": title, "category": category, "year": year, "poster_url": "", "description": "", "variants": [variant], "active": True, "created_at": now, "updated_at": now, "source": "telegram"})
-    context.user_data.pop("pending_media", None)
-    await msg.reply_text(f"Manually indexed {title}. It is now listed in the website and Mini App catalogue.")
 
 
 telegram_app = None
@@ -271,11 +269,8 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("stats", stats))
     telegram_app.add_handler(CommandHandler("cancel", cancel))
-    telegram_app.add_handler(CommandHandler("manual", manual))
     telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:\d+$"))
     telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
-    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_episode), group=0)
-    telegram_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, save_manual_metadata), group=1)
     await telegram_app.initialize()
     await telegram_app.updater.start_polling(drop_pending_updates=True)
     await telegram_app.start()
