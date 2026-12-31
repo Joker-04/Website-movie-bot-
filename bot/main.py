@@ -347,9 +347,12 @@ async def show_tmdb_match(message, context, index, edit=False):
         f"Match {index + 1} of {len(matches)}\n"
         f"{title} ({year})\n{label} · {provider} ID {identifier}\n\n{overview}"
     )
-    buttons = [[InlineKeyboardButton("Confirm this match", callback_data=f"tmdb:confirm:{index}")]]
+    navigation = []
+    if index > 0:
+        navigation.append(InlineKeyboardButton("⬅️ Previous", callback_data=f"tmdb:previous:{index - 1}"))
     if index + 1 < len(matches):
-        buttons[0].append(InlineKeyboardButton("Next match ➡️", callback_data=f"tmdb:next:{index + 1}"))
+        navigation.append(InlineKeyboardButton("Next match ➡️", callback_data=f"tmdb:next:{index + 1}"))
+    buttons = [navigation, [InlineKeyboardButton("✅ Confirm this match", callback_data=f"tmdb:confirm:{index}")]] if navigation else [[InlineKeyboardButton("✅ Confirm this match", callback_data=f"tmdb:confirm:{index}")]]
     keyboard = InlineKeyboardMarkup(buttons)
     poster = item.get("poster_path")
     poster_url = item.get("poster_url") or ((IMAGE + poster) if poster else "")
@@ -385,7 +388,7 @@ async def choose_match(update, context):
     except (KeyError, IndexError, ValueError):
         await query.answer("This selection expired. Please send the file again.", show_alert=True)
         return
-    if action == "next":
+    if action in ("next", "previous"):
         context.user_data["tmdb_match_index"] = index
         await query.answer(f"Showing match {index + 1} of {len(matches)}")
         return await show_tmdb_match(query.message, context, index, edit=True)
@@ -461,7 +464,7 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("stats", stats))
     telegram_app.add_handler(CommandHandler("cancel", cancel))
-    telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:(?:confirm|next):\d+$"))
+    telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:(?:confirm|next|previous):\d+$"))
     telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
     await telegram_app.initialize()
     await telegram_app.updater.start_polling(drop_pending_updates=True)
