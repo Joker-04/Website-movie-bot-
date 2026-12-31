@@ -131,7 +131,7 @@ async def api_catalog(q: str = "", category: str = ""):
         query["title"] = {"$regex": q.strip(), "$options": "i"}
     if category.strip():
         query["category"] = category.strip()
-    docs = await titles.find(query, {"title": 1, "category": 1, "year": 1, "poster_url": 1, "description": 1}).sort("created_at", -1).to_list(100)
+    docs = await titles.find(query, {"title": 1, "category": 1, "year": 1, "poster_url": 1, "description": 1, "variants.quality": 1}).sort("created_at", -1).to_list(100)
     categories = await titles.distinct("category", {"active": {"$ne": False}})
     return {
         "items": [{
@@ -141,6 +141,7 @@ async def api_catalog(q: str = "", category: str = ""):
             "year": item.get("year", ""),
             "poster_url": item.get("poster_url", ""),
             "description": item.get("description", ""),
+            "qualities": sorted({v.get("quality", "Original") for v in item.get("variants", []) if v.get("quality")}),
         } for item in docs],
         "categories": sorted([c for c in categories if c]),
     }
