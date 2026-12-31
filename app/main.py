@@ -10,6 +10,8 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import RedirectResponse, HTMLResponse, StreamingResponse
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.errors import FloodWaitError
+import logging
 from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -20,6 +22,7 @@ from bot.main import start_bot, stop_bot
 
 security = HTTPBasic()
 download_client = None
+log = logging.getLogger(__name__)
 
 def require_admin(credentials: HTTPBasicCredentials = Depends(security)):
     user_ok = compare_digest(credentials.username, settings.admin_username)
@@ -36,8 +39,31 @@ async def lifespan(app):
     await start_bot()
     global download_client
     if settings.telegram_api_id and settings.telegram_api_hash and settings.bot_token:
-        download_client = TelegramClient(StringSession(), settings.telegram_api_id, settings.telegram_api_hash)
-        await download_client.start(bot_token=settings.bot_token)
+        session = StringSession(settings.telegram_session_string) if settings.telegram_session_string else StringSession()
+        download_client = TelegramClient(session, settings.telegram_api_id, settings.telegram_api_hash)
+        try:
+            await download_client.connect()
+            if not await download_client.is_user_authorized():
+                if settings.telegram_session_string:
+                    log.error("TELEGRAM_SESSION_STRING is not authorized; website will start but downloads remain unavailable.")
+                else:
+                    await download_client.start(bot_token=settings.bot_token)
+            if download_client.is_connected() and await download_client.is_user_authorized():
+                log.info("Telethon download client connected and authorized.")
+        except FloodWaitError as exc:
+            log.error("Telegram rate-limited Telethon authorization for %s seconds. Website and upload bot will continue; downloads are temporarily unavailable. Configure TELEGRAM_SESSION_STRING to avoid repeated authorization.", exc.seconds)
+            try:
+                await download_client.disconnect()
+            except Exception:
+                pass
+            download_client = None
+        except Exception:
+            log.exception("Telethon download client could not start. Website and upload bot will continue; downloads are unavailable.")
+            try:
+                await download_client.disconnect()
+            except Exception:
+                pass
+            download_client = None
     try:
         yield
     finally:
