@@ -36,6 +36,10 @@ async def lifespan(app):
     await titles.create_index("title")
     await titles.create_index("category")
     await download_events.create_index("created_at")
+    from app.database import index_state, index_reviews
+    await index_state.create_index("_id", unique=True)
+    await index_reviews.create_index([("storage_chat_id", 1), ("storage_message_id", 1)], unique=True)
+    await index_reviews.create_index("status")
     await start_bot()
     global download_client
     if settings.telegram_api_id and settings.telegram_api_hash and settings.bot_token:
