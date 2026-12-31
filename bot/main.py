@@ -96,6 +96,8 @@ def clean_filename_for_tmdb(filename):
         r"dual.?audio|multi.?audio|dubbed|dub|org|original|"
         r"movie|film|web.?series|series|season|episode|"
         r"nf|amzn|dsnp|amazon|netflix|"
+        r"combined|chtv|hdtv|pdtv|ds4k|"
+        r"web.?telecast|telecast|rip|
         r"dd"
     )
     name = re.sub(rf"\b(?:{tags})\b", " ", name, flags=re.I)
