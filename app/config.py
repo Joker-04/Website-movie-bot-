@@ -9,6 +9,7 @@ class Settings:
     bot_token = os.getenv("BOT_TOKEN", "")
     telegram_api_id = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
     telegram_api_hash = os.getenv("TELEGRAM_API_HASH", "")
+    telegram_session_string = os.getenv("TELEGRAM_SESSION_STRING", "")
     mini_app_url = os.getenv("MINI_APP_URL", "")
     tmdb_api_key = os.getenv("TMDB_API_KEY", "")
     imdb_scraper_url = os.getenv("IMDB_SCRAPER_URL", "").rstrip("/")
