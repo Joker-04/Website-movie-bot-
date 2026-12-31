@@ -158,6 +158,47 @@ def title_search_variants(query):
     return variants
 
 
+async def imdb_scraper_search(query, year=None):
+    """Search the user's self-hosted IMDb Scraper API and normalize its results."""
+    if not settings.imdb_scraper_url or not query:
+        return []
+    results = []
+    seen = set()
+    async with httpx.AsyncClient(timeout=30) as client:
+        for kind in ("movie", "tv"):
+            response = await client.get(
+                f"{settings.imdb_scraper_url}/search",
+                params={"query": query, "type": kind},
+            )
+            response.raise_for_status()
+            for item in (response.json().get("results") or []):
+                imdb_id = item.get("id")
+                raw_type = str(item.get("type") or kind).lower()
+                media_type = "tv" if raw_type in ("tv", "series", "tvseries", "tvminiseries") or item.get("is_series") else "movie"
+                if not imdb_id or str(imdb_id) in seen:
+                    continue
+                seen.add(str(imdb_id))
+                item_year = str(item.get("year") or "")
+                image = item.get("image") or {}
+                results.append({
+                    "provider": "IMDb",
+                    "id": str(imdb_id),
+                    "external_id": str(imdb_id),
+                    "media_type": media_type,
+                    "title": item.get("title") or query,
+                    "name": item.get("title") or query,
+                    "release_date": item_year,
+                    "first_air_date": item_year,
+                    "overview": item.get("plot") or "",
+                    "poster_url": image.get("link") or "",
+                    "imdb_rating": (item.get("rating") or {}).get("value"),
+                })
+    if year:
+        exact = [item for item in results if (item.get("release_date") or "").startswith(str(year))]
+        results = exact + [item for item in results if item not in exact]
+    return results[:6]
+
+
 async def tvmaze_search(query):
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get("https://api.tvmaze.com/search/shows", params={"q": query})
@@ -208,6 +249,13 @@ async def search_metadata(query, year=None):
             log.exception("TMDB search failed for %r", candidate)
     for candidate in title_search_variants(query):
         try:
+            matches = await imdb_scraper_search(candidate, year)
+            if matches:
+                return matches, "IMDb"
+        except Exception:
+            log.exception("IMDb Scraper search failed for %r", candidate)
+    for candidate in title_search_variants(query):
+        try:
             matches = await tvmaze_search(candidate)
             if matches:
                 return matches, "TVmaze"
@@ -256,7 +304,7 @@ async def save_media(update, context):
         matches, provider = await search_metadata(query, year)
         if not matches:
             return await msg.reply_text(
-                f'File copied to storage, but no match was found for "{query}" on TMDB, TVmaze, or OMDb. '
+                f'File copied to storage, but no match was found for "{query}" on TMDB, IMDb, TVmaze, or OMDb. '
                 "Try a cleaner filename. Manual title entry is disabled."
             )
         context.user_data["tmdb_matches"] = matches
@@ -363,7 +411,16 @@ async def publish_selected(message, context, item, season=None, episode=None):
         "external_id": item.get("external_id") or (str(item.get("id")) if provider != "TMDB" and item.get("id") else None),
         "tmdb_id": tmdb_id, "tmdb_type": media_type, "active": True, "updated_at": now,
     }
-    existing = await titles.find_one({"tmdb_id": tmdb_id, "active": {"$ne": False}}) if tmdb_id else None
+    if tmdb_id:
+        existing = await titles.find_one({"tmdb_id": tmdb_id, "active": {"$ne": False}})
+    elif values.get("external_id"):
+        existing = await titles.find_one({
+            "provider": provider,
+            "external_id": values["external_id"],
+            "active": {"$ne": False},
+        })
+    else:
+        existing = None
     if existing:
         await titles.update_one({"_id": existing["_id"]}, {"$push": {"variants": variant}, "$set": values})
         result = f"Added {pending['quality']} file to existing {category}: {name}."
