@@ -67,13 +67,19 @@ def guess_quality(name):
 
 def guess_episode(name):
     m = re.search(r"(?:S(\d{1,2})\s*E(\d{1,3})|Season[ ._-]*(\d{1,2})[ ._-]*Episode[ ._-]*(\d{1,3}))", name, re.I)
-    return (int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))) if m else (None, None)
+    if m:
+        return int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))
+    season_only = re.search(r"(?:\bS(\d{1,2})\b|\bSeason[ ._-]*(\d{1,2})\b)", name, re.I)
+    return (int(season_only.group(1) or season_only.group(2)), None) if season_only else (None, None)
 
 
 def clean_filename_for_tmdb(filename):
     name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm)$", "", filename, flags=re.I)
     year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
     year = year_match.group(1) if year_match else None
+    # Remove season/episode markers before removing other numbers, keeping the series title intact.
+    name = re.sub(r"\bS\d{1,2}(?:\s*E\d{1,3})?\b", " ", name, flags=re.I)
+    name = re.sub(r"\bSeason[ ._-]*\d{1,2}(?:[ ._-]*Episode[ ._-]*\d{1,3})?\b", " ", name, flags=re.I)
     name = re.sub(r"\[[^]]*\]|\([^)]*\)", " ", name)
     name = re.sub(r"\b(19\d{2}|20\d{2})\b", " ", name)
     name = re.sub(
