@@ -525,6 +525,8 @@ def get_bulk_telegram_client():
     import sys
     main_module = sys.modules.get("app.main")
     client = getattr(main_module, "download_client", None) if main_module else None
+    if not settings.telegram_session_string:
+        return None
     if not client or not client.is_connected() or not client.is_user_authorized():
         return None
     return client
@@ -597,7 +599,12 @@ async def run_bulk_index(chat_id, status_message):
     try:
         async for message in client.iter_messages(int(chat_id), min_id=last_id, reverse=True):
             await bulk_resume_event.wait()
-            if not message or not getattr(message, "document", None):
+            if not message or not getattr(message, "document", None) or not (
+                str(getattr(message.file, "mime_type", "") or "").startswith("video/")
+                or str(getattr(message.file, "name", "") or "").lower().endswith((
+                    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".mpeg", ".mpg", ".ts"
+                ))
+            ):
                 await index_state.update_one(
                     {"_id": "storage_bulk_index"},
                     {"$set": {"last_message_id": int(getattr(message, "id", last_id) or last_id)},
@@ -692,7 +699,7 @@ async def index_command(update, context):
     client = get_bulk_telegram_client()
     if not client:
         return await msg.reply_text(
-            "Bulk indexing requires an authorized TELEGRAM_SESSION_STRING in Koyeb. "
+            "Bulk indexing requires a TELEGRAM_SESSION_STRING created from your Telegram user account in Koyeb. "
             "Adding the bot as a channel admin alone cannot read the full channel history."
         )
     bulk_resume_event.set()
