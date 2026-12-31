@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 import httpx
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, WebAppInfo
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
 from app.config import settings
@@ -171,27 +171,52 @@ async def save_media(update, context):
                 "Please check the filename and upload it again. Manual title entry is disabled."
             )
         context.user_data["tmdb_matches"] = matches
+        context.user_data["tmdb_match_index"] = 0
         await msg.reply_text(
-            f'File copied to storage. TMDB found {len(matches)} possible matches for "{query}".\n'
-            "Choose the correct poster and title to publish it on MovieEra."
+            f'TMDB found {len(matches)} possible matches for "{query}". '
+            "Review one result at a time below."
         )
-        for idx, item in enumerate(matches):
-            media_type = item.get("media_type")
-            title = item.get("title") if media_type == "movie" else item.get("name")
-            year = (item.get("release_date") or item.get("first_air_date") or "")[:4]
-            overview = (item.get("overview") or "No description available.")[:650]
-            label = "Movie" if media_type == "movie" else "TV Series"
-            caption = f"{title} ({year or 'year unknown'})\n{label} · TMDB ID {item['id']}\n\n{overview}"
-            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Confirm this match", callback_data=f"tmdb:{idx}")]])
-            poster = item.get("poster_path")
-            if poster:
-                await context.bot.send_photo(chat_id=chat.id, photo=IMAGE + poster, caption=caption, reply_markup=keyboard)
-            else:
-                await msg.reply_text(caption, reply_markup=keyboard)
-        await msg.reply_text("Use /cancel to cancel this upload.")
+        await show_tmdb_match(msg, context, 0)
     except Exception:
         log.exception("Telegram storage or metadata search failed")
         await msg.reply_text("Storage failed. Check STORAGE_CHANNEL_ID and bot posting permissions.")
+
+
+async def show_tmdb_match(message, context, index, edit=False):
+    matches = context.user_data.get("tmdb_matches", [])
+    if not matches or index < 0 or index >= len(matches):
+        return
+    item = matches[index]
+    media_type = item.get("media_type")
+    title = item.get("title") if media_type == "movie" else item.get("name")
+    date = item.get("release_date") or item.get("first_air_date") or ""
+    year = date[:4] or "year unknown"
+    label = "Movie" if media_type == "movie" else "TV Series"
+    overview = (item.get("overview") or "No description available.")[:650]
+    caption = (
+        f"Match {index + 1} of {len(matches)}\\n"
+        f"{title} ({year})\\n{label} · TMDB ID {item['id']}\\n\\n{overview}"
+    )
+    buttons = [[InlineKeyboardButton("Confirm this match", callback_data=f"tmdb:confirm:{index}")]]
+    if index + 1 < len(matches):
+        buttons[0].append(InlineKeyboardButton("Next match ➡️", callback_data=f"tmdb:next:{index + 1}"))
+    keyboard = InlineKeyboardMarkup(buttons)
+    poster = item.get("poster_path")
+    if edit:
+        if getattr(message, "photo", None):
+            if poster:
+                await message.edit_media(
+                    media=InputMediaPhoto(media=IMAGE + poster, caption=caption),
+                    reply_markup=keyboard,
+                )
+            else:
+                await message.edit_caption(caption=caption, reply_markup=keyboard)
+        else:
+            await message.edit_text(caption, reply_markup=keyboard)
+    elif poster:
+        await message.reply_photo(photo=IMAGE + poster, caption=caption, reply_markup=keyboard)
+    else:
+        await message.reply_text(caption, reply_markup=keyboard)
 
 
 async def choose_match(update, context):
@@ -200,17 +225,22 @@ async def choose_match(update, context):
         return
     if not is_admin(query.from_user.id):
         return await query.answer("Not authorized.", show_alert=True)
-    await query.answer()
     try:
-        idx = int(query.data.split(":")[1])
-        item = context.user_data["tmdb_matches"][idx]
+        _, action, raw_index = query.data.split(":")
+        index = int(raw_index)
+        matches = context.user_data["tmdb_matches"]
         pending = context.user_data["pending_media"]
+        item = matches[index]
     except (KeyError, IndexError, ValueError):
-        return await query.message.reply_text("This selection expired. Please send the file again.")
-    media_type = item.get("media_type")
-    name = item.get("title") if media_type == "movie" else item.get("name")
-    date = item.get("release_date") or item.get("first_air_date") or ""
-    poster = IMAGE + item["poster_path"] if item.get("poster_path") else ""
+        await query.answer("This selection expired. Please send the file again.", show_alert=True)
+        return
+    if action == "next":
+        context.user_data["tmdb_match_index"] = index
+        await query.answer(f"Showing match {index + 1} of {len(matches)}")
+        return await show_tmdb_match(query.message, context, index, edit=True)
+    if action != "confirm":
+        return await query.answer("Unknown selection.", show_alert=True)
+    await query.answer("Match confirmed. Publishing to MovieEra…")
     season, episode = guess_episode(pending["file_name"])
     await publish_selected(query.message, context, item, season, episode)
 
@@ -269,7 +299,7 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("stats", stats))
     telegram_app.add_handler(CommandHandler("cancel", cancel))
-    telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:\d+$"))
+    telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:(?:confirm|next):\d+$"))
     telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
     await telegram_app.initialize()
     await telegram_app.updater.start_polling(drop_pending_updates=True)
