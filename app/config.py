@@ -7,6 +7,8 @@ class Settings:
     mongodb_uri = os.getenv("MONGODB_URI", "mongodb://localhost:27017")
     mongodb_database = os.getenv("MONGODB_DATABASE", "moviehub")
     bot_token = os.getenv("BOT_TOKEN", "")
+    telegram_api_id = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
+    telegram_api_hash = os.getenv("TELEGRAM_API_HASH", "")
     mini_app_url = os.getenv("MINI_APP_URL", "")
     tmdb_api_key = os.getenv("TMDB_API_KEY", "")
     omdb_api_key = os.getenv("OMDB_API_KEY", "")
