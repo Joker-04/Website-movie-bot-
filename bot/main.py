@@ -1,5 +1,6 @@
 import logging
 import re
+from difflib import SequenceMatcher
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -292,6 +293,48 @@ async def search_metadata(query, year=None):
     return [], "IMDb / TMDB / TVmaze / OMDb"
 
 
+def metadata_match_score(filename_title, item):
+    """Score title similarity and reject conflicting release years."""
+    expected, filename_year = clean_filename_for_tmdb(filename_title)
+    candidate = item.get("title") if item.get("media_type") == "movie" else item.get("name")
+    if not expected or not candidate:
+        return 0.0
+    normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+    left, right = normalize(expected), normalize(candidate)
+    if not left or not right:
+        return 0.0
+    score = SequenceMatcher(None, left, right).ratio()
+    left_tokens, right_tokens = set(left.split()), set(right.split())
+    if left_tokens and right_tokens:
+        overlap = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+        score = max(score, overlap)
+    result_date = item.get("release_date") or item.get("first_air_date") or ""
+    result_year = str(result_date)[:4]
+    if filename_year and result_year and filename_year != result_year:
+        return 0.0
+    if filename_year and not result_year:
+        return min(score, 0.89)
+    return score
+
+
+def get_confident_metadata_match(filename_title, matches):
+    """Auto-select only a unique, near-exact title match with a poster."""
+    scored = sorted(
+        ((metadata_match_score(filename_title, item), item) for item in matches),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    if not scored or scored[0][0] < 0.94:
+        return None
+    # Do not auto-publish when multiple candidates are effectively tied.
+    if len(scored) > 1 and scored[1][0] >= 0.94:
+        return None
+    item = scored[0][1]
+    if not (item.get("poster_url") or item.get("poster_path")):
+        return None
+    return item
+
+
 async def save_media(update, context):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
     if not msg or not user or not chat:
@@ -331,9 +374,20 @@ async def save_media(update, context):
         context.user_data["tmdb_matches"] = matches
         context.user_data["tmdb_match_index"] = 0
         context.user_data["match_provider"] = provider
+
+        best_match = get_confident_metadata_match(query, matches)
+        if best_match:
+            season, episode = guess_episode(filename)
+            matched_title = best_match.get("title") if best_match.get("media_type") == "movie" else best_match.get("name")
+            await msg.reply_text(
+                f'High-confidence match found: {matched_title}. '
+                "Poster and metadata found; publishing this file automatically."
+            )
+            return await publish_selected(msg, context, best_match, season, episode)
+
         await msg.reply_text(
             f'{provider} found {len(matches)} possible matches for "{query}". '
-            "Review one result at a time below."
+            "No single high-confidence match was found, so please review one result at a time."
         )
         await show_tmdb_match(msg, context, 0)
     except Exception:
