@@ -341,8 +341,8 @@ def get_confident_metadata_match(filename_title, matches):
 
 async def save_media(update, context):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    # Channel posts have no effective_user; they are handled by the channel-post indexer.
     if not msg or not user or not chat:
-        log.info("Ignoring media update without an effective user, message, or chat.")
         return
     if not is_admin(user.id):
         return await msg.reply_text("Not authorized.")
@@ -707,7 +707,7 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("index_resume", index_resume_command))
     telegram_app.add_handler(CommandHandler("index_review", index_review_command))
     telegram_app.add_handler(CallbackQueryHandler(choose_match, pattern=r"^tmdb:(?:confirm|next|previous):\d+$"))
-    telegram_app.add_handler(MessageHandler(filters.Chat(chat_id=int(settings.storage_channel_id)) & (filters.Document.ALL | filters.VIDEO), index_storage_channel_post))
+    telegram_app.add_handler(MessageHandler(filters.ChatType.CHANNEL & (filters.Document.ALL | filters.VIDEO), index_storage_channel_post))
     telegram_app.add_handler(MessageHandler(filters.Document.ALL | filters.VIDEO | filters.PHOTO, save_media))
     await telegram_app.initialize()
     await telegram_app.updater.start_polling(drop_pending_updates=True)
