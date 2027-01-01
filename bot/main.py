@@ -80,53 +80,65 @@ def guess_episode(name):
 
 
 def clean_filename_for_tmdb(filename):
-    # If a filename starts with a Telegram-style @handle, discard that handle
-    # and keep the actual title after the first underscore or dot.
-    # Example: @jskdbsgj_mirzapur -> mirzapur
-    filename = re.sub(r"^\s*@[^_.\s]+[_.]+", "", filename)
-    # Remove known uploader/channel labels that are not part of the movie title.
-    filename = re.sub(
+    """Extract a searchable title and year from noisy Telegram media filenames.
+
+    Underscores are separators, not word characters: normalize them before
+    applying word-boundary filters so tags like _1080p_ are always removed.
+    """
+    name = str(filename or "").strip()
+
+    # Remove a leading Telegram/uploader handle and begin at the next segment.
+    # Examples: @channel_Akhanda_2021_1080p.mkv -> Akhanda ...
+    #           @channel.Akhanda.2021.1080p.mkv -> Akhanda ...
+    name = re.sub(r"^\s*@[^\s_.-]+(?:[_.-]+|\s+)", "", name)
+
+    # Remove known leading uploader labels.
+    name = re.sub(
         r"^\s*(?:Clipmate\s*Movies|ClipmateMovies|Clipmate|Movies4u|Movies\s*Hub)\s*[-_.:|]*\s*",
         "",
-        filename,
+        name,
         flags=re.I,
     )
-    # Keep the release year for provider filtering, but remove it from the search title.
-    name = re.sub(r"\.(mkv|mp4|avi|mov|m4v|webm|mpeg|mpg|ts)$", "", filename, flags=re.I)
-    year_match = re.search(r"\b(19\d{2}|20\d{2})\b", name)
-    year = year_match.group(1) if year_match else None
 
-    # Remove season / episode markers before general number cleanup.
-    name = re.sub(r"\bS\d{1,2}(?:\s*E\d{1,3})?\b", " ", name, flags=re.I)
+    # Drop extension, then turn filename separators into spaces BEFORE filtering.
+    name = re.sub(r"\.(?:mkv|mp4|avi|mov|m4v|webm|mpeg|mpg|ts|wmv|flv)$", "", name, flags=re.I)
+    name = re.sub(r"[_ .]+", " ", name)
+    name = re.sub(r"[|+•,:;]+", " ", name)
+    name = re.sub(r"\s+", " ", name).strip()
+
+    # Keep the year separately for provider-side filtering.
+    year_match = re.search(r"(?<!\d)(?:19\d{2}|20\d{2})(?!\d)", name)
+    year = year_match.group(0) if year_match else None
+
+    # Remove season / episode identifiers, but not ordinary title words.
+    name = re.sub(r"\bS\s*\d{1,2}\s*E\s*\d{1,3}\b", " ", name, flags=re.I)
     name = re.sub(r"\bSeason\s*\d{1,2}(?:\s*Episode\s*\d{1,3})?\b", " ", name, flags=re.I)
-    name = re.sub(r"\b\d{1,2}x\d{1,3}\b", " ", name, flags=re.I)
+    name = re.sub(r"\b\d{1,2}\s*x\s*\d{1,3}\b", " ", name, flags=re.I)
 
-    # Remove bracketed release notes and common quality, source, language and codec tags.
-    name = re.sub(r"\[[^]]*\]|\([^)]*\)", " ", name)
+    # Remove bracketed release notes and common resolution/source/codec/audio tags.
+    name = re.sub(r"\[[^]]*\]|\([^)]*\)|\{[^}]*\}", " ", name)
     tags = (
-        r"2160p|1080p|720p|480p|360p|4k|8k|"
-        r"x264|x265|h264|h265|hevc|av1|"
-        r"hdrip|webrip|web.?dl|web.?rip|bluray|blu.?ray|brrip|dvdrip|"
+        r"2160p|1080p|720p|576p|540p|480p|360p|240p|4k|8k|"
+        r"uhd|fhd|hd|sd|"
+        r"x264|x265|h264|h265|hevc|av1|10bit|8bit|"
+        r"hdrip|webrip|web\s*dl|bluray|blu\s*ray|brrip|dvdrip|"
         r"aac|dts|ddp?\d?(?:\.\d)?|ac3|esubs?|subs?|"
         r"proper|repack|rerip|limited|extended|hq|hdtc|hdcam|hdcamrip|camrip|tc|ts|"
         r"bollywood|hollywood|hindi|english|tamil|telugu|malayalam|kannada|"
-        r"dual.?audio|multi.?audio|dubbed|dub|org|original|"
-        r"movie|film|web.?series|series|season|episode|"
+        r"dual\s*audio|multi\s*audio|dubbed|dub|org|original|"
+        r"movie|film|web\s*series|series|season|episode|"
         r"nf|amzn|dsnp|amazon|netflix|"
-        r"combined|chtv|hdtv|pdtv|ds4k|web.?telecast|telecast|rip|"
-        r"dd"
+        r"combined|chtv|hdtv|pdtv|ds4k|web\s*telecast|telecast|rip|dd"
     )
     name = re.sub(rf"\b(?:{tags})\b", " ", name, flags=re.I)
-    if year:
-        name = re.sub(rf"\b{re.escape(year)}\b", " ", name)
 
-    # Treat punctuation and release separators (including @, dots, bullets and +) as spaces.
-    name = re.sub(r"[^A-Za-z0-9]+", " ", name)
-    # Remove standalone release numbers / resolution fragments.
+    # Remove the release year and remaining standalone release numbers.
+    if year:
+        name = re.sub(rf"(?<!\d){re.escape(year)}(?!\d)", " ", name)
     name = re.sub(r"\b\d+\b", " ", name)
+    name = re.sub(r"[^A-Za-z0-9]+", " ", name)
     name = re.sub(r"\s+", " ", name).strip()
     return name, year
-
 
 async def tmdb_search(query, year=None):
     if not settings.tmdb_api_key:
