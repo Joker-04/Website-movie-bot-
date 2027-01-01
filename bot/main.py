@@ -79,6 +79,10 @@ def guess_episode(name):
 
 
 def clean_filename_for_tmdb(filename):
+    # If a filename starts with a Telegram-style @handle, discard that handle
+    # and keep the actual title after the first underscore or dot.
+    # Example: @jskdbsgj_mirzapur -> mirzapur
+    filename = re.sub(r"^\\s*@[^_.\\s]+[_.]+", "", filename)
     # Remove known uploader/channel labels that are not part of the movie title.
     filename = re.sub(
         r"^\s*(?:Clipmate\s*Movies|ClipmateMovies|Clipmate|Movies4u|Movies\s*Hub)\s*[-_.:|]*\s*",
@@ -263,14 +267,8 @@ async def omdb_search(query):
 
 
 async def search_metadata(query, year=None):
-    # IMDb Scraper is the preferred provider; use the others as fallbacks.
-    for candidate in title_search_variants(query):
-        try:
-            matches = await imdb_scraper_search(candidate, year)
-            if matches:
-                return matches, "IMDb"
-        except Exception:
-            log.exception("IMDb Scraper search failed for %r", candidate)
+    # TMDB is the primary metadata source; use IMDb Scraper and other
+    # providers only when TMDB has no results for the cleaned query variants.
     for candidate in title_search_variants(query):
         try:
             matches = await tmdb_search(candidate, year)
@@ -280,6 +278,13 @@ async def search_metadata(query, year=None):
                 return matches, "TMDB"
         except Exception:
             log.exception("TMDB search failed for %r", candidate)
+    for candidate in title_search_variants(query):
+        try:
+            matches = await imdb_scraper_search(candidate, year)
+            if matches:
+                return matches, "IMDb"
+        except Exception:
+            log.exception("IMDb Scraper search failed for %r", candidate)
     for candidate in title_search_variants(query):
         try:
             matches = await tvmaze_search(candidate)
