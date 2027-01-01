@@ -37,7 +37,7 @@ async def lifespan(app):
     await titles.create_index("category")
     await download_events.create_index("created_at")
     from app.database import index_state, index_reviews
-    await index_state.create_index("_id", unique=True)
+    # MongoDB automatically creates a unique _id index; do not recreate it.
     await index_reviews.create_index([("storage_chat_id", 1), ("storage_message_id", 1)], unique=True)
     await index_reviews.create_index("status")
     await start_bot()
