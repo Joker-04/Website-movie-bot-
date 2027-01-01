@@ -12,6 +12,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 
 from app.config import settings
 from app.database import titles, index_state, index_reviews
+from bot.metadata_enrichment import enrich_selected_metadata
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ def clean_filename_for_tmdb(filename):
     # If a filename starts with a Telegram-style @handle, discard that handle
     # and keep the actual title after the first underscore or dot.
     # Example: @jskdbsgj_mirzapur -> mirzapur
-    filename = re.sub(r"^\\s*@[^_.\\s]+[_.]+", "", filename)
+    filename = re.sub(r"^\s*@[^_.\s]+[_.]+", "", filename)
     # Remove known uploader/channel labels that are not part of the movie title.
     filename = re.sub(
         r"^\s*(?:Clipmate\s*Movies|ClipmateMovies|Clipmate|Movies4u|Movies\s*Hub)\s*[-_.:|]*\s*",
@@ -274,80 +275,74 @@ async def omdb_search(query):
     return results[:12]
 
 async def search_metadata(query, year=None):
-    """Search all providers in priority order; never stop after TMDB returns results."""
+    """Search all providers and merge candidates using title/year/type plus IMDb IDs."""
     variants = title_search_variants(query) or [query]
     searches = [
-        ("TMDB", lambda candidate: tmdb_search(candidate, year)),
-        ("IMDb", lambda candidate: imdb_scraper_search(candidate, year)),
-        ("TVmaze", lambda candidate: tvmaze_search(candidate)),
-        ("OMDb", lambda candidate: omdb_search(candidate)),
+        ("TMDB", lambda q: tmdb_search(q, year)),
+        ("IMDb", lambda q: imdb_scraper_search(q, year)),
+        ("TVmaze", lambda q: tvmaze_search(q)),
+        ("OMDb", lambda q: omdb_search(q)),
     ]
     gathered, successful = [], []
     for provider_name, search_func in searches:
-        provider_results = []
+        found_for_provider = []
         for candidate in variants:
             try:
-                found = await search_func(candidate)
-                for result in found or []:
+                for result in await search_func(candidate) or []:
                     item = dict(result)
-                    item.setdefault("provider", provider_name)
-                    provider_results.append(item)
+                    item.setdefault('provider', provider_name)
+                    found_for_provider.append(item)
             except Exception:
-                log.exception("%s search failed for %r", provider_name, candidate)
-        if provider_results:
+                log.exception('%s search failed for %r', provider_name, candidate)
+        if found_for_provider:
             successful.append(provider_name)
-            gathered.extend(provider_results)
-
+            gathered.extend(found_for_provider)
     if not gathered:
-        return [], "TMDB / IMDb Scraper / TVmaze / OMDb"
-
+        return [], 'TMDB / IMDb Scraper / TVmaze / OMDb'
     def norm(value):
-        return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
-
+        return re.sub(r'[^a-z0-9]+', ' ', str(value or '').casefold()).strip()
+    parents = list(range(len(gathered)))
+    def find(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb: parents[rb] = ra
+    title_owner, imdb_owner = {}, {}
+    for i, item in enumerate(gathered):
+        kind = item.get('media_type') or 'movie'
+        name = item.get('title') if kind == 'movie' else item.get('name')
+        date = item.get('release_date') or item.get('first_air_date') or ''
+        title_key = (norm(name), str(date)[:4], kind)
+        if title_key[0]:
+            if title_key in title_owner: union(i, title_owner[title_key])
+            else: title_owner[title_key] = i
+        imdb = str(item.get('external_id') or item.get('imdb_id') or '')
+        if imdb.startswith('tt'):
+            key = (imdb, kind)
+            if key in imdb_owner: union(i, imdb_owner[key])
+            else: imdb_owner[key] = i
     groups = {}
-    for item in gathered:
-        kind = item.get("media_type") or "movie"
-        name = item.get("title") if kind == "movie" else item.get("name")
-        date = item.get("release_date") or item.get("first_air_date") or ""
-        year_value = str(date)[:4]
-        imdb_id = str(item.get("external_id") or "")
-        key = ("imdb", imdb_id, kind) if imdb_id.startswith("tt") else ("title", norm(name), year_value, kind)
-        if not key[1]:
-            continue
-        group = groups.setdefault(key, {"records": [], "providers": set()})
-        group["records"].append(item)
-        group["providers"].add(item.get("provider", "Unknown"))
-
+    for i, item in enumerate(gathered): groups.setdefault(find(i), []).append(item)
+    priority = {'TMDB': 0, 'IMDb': 1, 'OMDb': 2, 'TVmaze': 3}
     merged = []
-    for group in groups.values():
-        records = group["records"]
-        records.sort(key=lambda item: (
-            item.get("provider") != "TMDB",
-            not bool(item.get("poster_path") or item.get("poster_url")),
-            not bool(item.get("overview")),
-        ))
+    for records in groups.values():
+        providers = sorted({r.get('provider', 'Unknown') for r in records})
+        records.sort(key=lambda r: (priority.get(r.get('provider'), 9), not bool(r.get('poster_path') or r.get('poster_url')), not bool(r.get('overview'))))
         canonical = dict(records[0])
-        canonical["matched_providers"] = sorted(group["providers"])
-        canonical["provider_count"] = len(group["providers"])
-        for record in records:
-            ext = record.get("external_id")
-            if ext and str(ext).startswith("tt"):
-                canonical["imdb_id"] = str(ext)
-                if not canonical.get("external_id"):
-                    canonical["external_id"] = str(ext)
-                break
-        if not (canonical.get("poster_path") or canonical.get("poster_url")):
-            canonical["poster_url"] = next((r.get("poster_url") for r in records if r.get("poster_url")), "")
-        if not canonical.get("overview"):
-            canonical["overview"] = next((r.get("overview") for r in records if r.get("overview")), "")
+        canonical['matched_providers'] = providers
+        canonical['provider_count'] = len(providers)
+        for field in ('poster_url', 'poster_path', 'overview', 'external_id', 'imdb_id'):
+            if not canonical.get(field): canonical[field] = next((r.get(field) for r in records if r.get(field)), None)
+        imdb = next((str(r.get('external_id') or r.get('imdb_id')) for r in records if str(r.get('external_id') or r.get('imdb_id') or '').startswith('tt')), None)
+        if imdb: canonical['imdb_id'] = imdb; canonical['external_id'] = imdb
+        tmdb_record = next((r for r in records if r.get('provider') == 'TMDB'), None)
+        if tmdb_record and str(tmdb_record.get('id', '')).isdigit(): canonical['tmdb_id'] = int(tmdb_record['id'])
         merged.append(canonical)
-
-    merged.sort(key=lambda item: (
-        item.get("provider_count", 1),
-        metadata_match_score(query, item),
-        bool(item.get("poster_path") or item.get("poster_url")),
-    ), reverse=True)
-    return merged[:12], " + ".join(successful)
+    merged.sort(key=lambda item: (item.get('provider_count', 1), metadata_match_score(query, item), bool(item.get('poster_path') or item.get('poster_url'))), reverse=True)
+    return merged[:12], ' + '.join(successful)
 
 def metadata_match_score(filename_title, item):
     """Score title similarity and reject conflicting release years."""
@@ -523,11 +518,13 @@ async def publish_selected(message, context, item, season=None, episode=None):
     pending = context.user_data.get("pending_media")
     if not pending:
         return await message.reply_text("Pending file not found. Please send it again.")
+    metadata = await enrich_selected_metadata(item)
     media_type = item.get("media_type")
     name = item.get("title") if media_type == "movie" else item.get("name")
-    date = item.get("release_date") or item.get("first_air_date") or ""
-    provider = item.get("provider", "TMDB")
-    tmdb_id = int(item["id"]) if provider == "TMDB" and str(item.get("id", "")).isdigit() else None
+    date = item.get("release_date") or item.get("first_air_date") or metadata.get("release_date") or metadata.get("first_air_date") or ""
+    provider = metadata.get("provider") or item.get("provider", "TMDB")
+    tmdb_id = metadata.get("tmdb_id") or item.get("tmdb_id")
+    tmdb_id = int(tmdb_id) if str(tmdb_id or "").isdigit() else None
     category = "Movie" if media_type == "movie" else "TV Series"
     now = datetime.now(timezone.utc)
     variant = {
@@ -539,8 +536,10 @@ async def publish_selected(message, context, item, season=None, episode=None):
     }
     values = {
         "title": name, "category": category, "year": date[:4],
-        "poster_url": item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
-        "description": item.get("overview", ""), "provider": provider,
+        "poster_url": metadata.get("poster_url") or item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
+        "backdrop_url": metadata.get("backdrop_url", ""),
+        "description": metadata.get("synopsis") or item.get("overview", ""), "provider": provider,
+        "metadata": metadata,
         "external_id": item.get("external_id") or (str(item.get("id")) if provider != "TMDB" and item.get("id") else None),
         "tmdb_id": tmdb_id, "tmdb_type": media_type, "active": True, "updated_at": now,
     }
@@ -666,11 +665,13 @@ async def index_storage_channel_post(update, context):
 
 async def publish_bulk_variant(message, filename, item, chat_id):
     season, episode = guess_episode(filename)
+    metadata = await enrich_selected_metadata(item)
     media_type = item.get("media_type")
     name = item.get("title") if media_type == "movie" else item.get("name")
-    date = item.get("release_date") or item.get("first_air_date") or ""
-    provider = item.get("provider", "TMDB")
-    tmdb_id = int(item["id"]) if provider == "TMDB" and str(item.get("id", "")).isdigit() else None
+    date = item.get("release_date") or item.get("first_air_date") or metadata.get("release_date") or metadata.get("first_air_date") or ""
+    provider = metadata.get("provider") or item.get("provider", "TMDB")
+    tmdb_id = metadata.get("tmdb_id") or item.get("tmdb_id")
+    tmdb_id = int(tmdb_id) if str(tmdb_id or "").isdigit() else None
     category = "Movie" if media_type == "movie" else "TV Series"
     now = datetime.now(timezone.utc)
     document = getattr(message, "document", None)
@@ -686,8 +687,10 @@ async def publish_bulk_variant(message, filename, item, chat_id):
     }
     values = {
         "title": name, "category": category, "year": date[:4],
-        "poster_url": item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
-        "description": item.get("overview", ""), "provider": provider,
+        "poster_url": metadata.get("poster_url") or item.get("poster_url") or ((IMAGE + item["poster_path"]) if item.get("poster_path") else ""),
+        "backdrop_url": metadata.get("backdrop_url", ""),
+        "description": metadata.get("synopsis") or item.get("overview", ""), "provider": provider,
+        "metadata": metadata,
         "external_id": item.get("external_id") or (str(item.get("id")) if provider != "TMDB" and item.get("id") else None),
         "tmdb_id": tmdb_id, "tmdb_type": media_type, "active": True, "updated_at": now,
     }
