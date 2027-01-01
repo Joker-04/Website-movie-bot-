@@ -249,58 +249,105 @@ async def tvmaze_search(query):
 async def omdb_search(query):
     if not settings.omdb_api_key:
         return []
+    results, seen = [], set()
     async with httpx.AsyncClient(timeout=20) as client:
         for kind in ("movie", "series"):
             response = await client.get("https://www.omdbapi.com/", params={"apikey": settings.omdb_api_key, "s": query, "type": kind})
             response.raise_for_status()
             payload = response.json()
-            if payload.get("Response") == "True":
-                return [{
-                    "provider": "OMDb", "id": item.get("imdbID"), "external_id": item.get("imdbID"),
+            if payload.get("Response") != "True":
+                continue
+            for item in payload.get("Search", [])[:6]:
+                imdb_id = item.get("imdbID")
+                if not imdb_id or imdb_id in seen:
+                    continue
+                seen.add(imdb_id)
+                item_year = (item.get("Year") or "")[:4]
+                results.append({
+                    "provider": "OMDb", "id": imdb_id, "external_id": imdb_id,
                     "media_type": "tv" if item.get("Type") == "series" else "movie",
                     "title": item.get("Title"), "name": item.get("Title"),
-                    "release_date": (item.get("Year") or "")[:4], "first_air_date": (item.get("Year") or "")[:4],
+                    "release_date": item_year, "first_air_date": item_year,
                     "overview": "Metadata supplied by OMDb.",
                     "poster_url": item.get("Poster") if item.get("Poster") not in (None, "N/A") else "",
-                } for item in payload.get("Search", [])[:6]]
-    return []
-
+                })
+    return results[:12]
 
 async def search_metadata(query, year=None):
-    # TMDB is the primary metadata source; use IMDb Scraper and other
-    # providers only when TMDB has no results for the cleaned query variants.
-    for candidate in title_search_variants(query):
-        try:
-            matches = await tmdb_search(candidate, year)
-            if matches:
-                for item in matches:
-                    item["provider"] = "TMDB"
-                return matches, "TMDB"
-        except Exception:
-            log.exception("TMDB search failed for %r", candidate)
-    for candidate in title_search_variants(query):
-        try:
-            matches = await imdb_scraper_search(candidate, year)
-            if matches:
-                return matches, "IMDb"
-        except Exception:
-            log.exception("IMDb Scraper search failed for %r", candidate)
-    for candidate in title_search_variants(query):
-        try:
-            matches = await tvmaze_search(candidate)
-            if matches:
-                return matches, "TVmaze"
-        except Exception:
-            log.exception("TVmaze search failed for %r", candidate)
-    for candidate in title_search_variants(query):
-        try:
-            matches = await omdb_search(candidate)
-            if matches:
-                return matches, "OMDb"
-        except Exception:
-            log.exception("OMDb search failed for %r", candidate)
-    return [], "IMDb / TMDB / TVmaze / OMDb"
+    """Search all providers in priority order; never stop after TMDB returns results."""
+    variants = title_search_variants(query) or [query]
+    searches = [
+        ("TMDB", lambda candidate: tmdb_search(candidate, year)),
+        ("IMDb", lambda candidate: imdb_scraper_search(candidate, year)),
+        ("TVmaze", lambda candidate: tvmaze_search(candidate)),
+        ("OMDb", lambda candidate: omdb_search(candidate)),
+    ]
+    gathered, successful = [], []
+    for provider_name, search_func in searches:
+        provider_results = []
+        for candidate in variants:
+            try:
+                found = await search_func(candidate)
+                for result in found or []:
+                    item = dict(result)
+                    item.setdefault("provider", provider_name)
+                    provider_results.append(item)
+            except Exception:
+                log.exception("%s search failed for %r", provider_name, candidate)
+        if provider_results:
+            successful.append(provider_name)
+            gathered.extend(provider_results)
 
+    if not gathered:
+        return [], "TMDB / IMDb Scraper / TVmaze / OMDb"
+
+    def norm(value):
+        return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
+
+    groups = {}
+    for item in gathered:
+        kind = item.get("media_type") or "movie"
+        name = item.get("title") if kind == "movie" else item.get("name")
+        date = item.get("release_date") or item.get("first_air_date") or ""
+        year_value = str(date)[:4]
+        imdb_id = str(item.get("external_id") or "")
+        key = ("imdb", imdb_id, kind) if imdb_id.startswith("tt") else ("title", norm(name), year_value, kind)
+        if not key[1]:
+            continue
+        group = groups.setdefault(key, {"records": [], "providers": set()})
+        group["records"].append(item)
+        group["providers"].add(item.get("provider", "Unknown"))
+
+    merged = []
+    for group in groups.values():
+        records = group["records"]
+        records.sort(key=lambda item: (
+            item.get("provider") != "TMDB",
+            not bool(item.get("poster_path") or item.get("poster_url")),
+            not bool(item.get("overview")),
+        ))
+        canonical = dict(records[0])
+        canonical["matched_providers"] = sorted(group["providers"])
+        canonical["provider_count"] = len(group["providers"])
+        for record in records:
+            ext = record.get("external_id")
+            if ext and str(ext).startswith("tt"):
+                canonical["imdb_id"] = str(ext)
+                if not canonical.get("external_id"):
+                    canonical["external_id"] = str(ext)
+                break
+        if not (canonical.get("poster_path") or canonical.get("poster_url")):
+            canonical["poster_url"] = next((r.get("poster_url") for r in records if r.get("poster_url")), "")
+        if not canonical.get("overview"):
+            canonical["overview"] = next((r.get("overview") for r in records if r.get("overview")), "")
+        merged.append(canonical)
+
+    merged.sort(key=lambda item: (
+        item.get("provider_count", 1),
+        metadata_match_score(query, item),
+        bool(item.get("poster_path") or item.get("poster_url")),
+    ), reverse=True)
+    return merged[:12], " + ".join(successful)
 
 def metadata_match_score(filename_title, item):
     """Score title similarity and reject conflicting release years."""
@@ -327,22 +374,21 @@ def metadata_match_score(filename_title, item):
 
 
 def get_confident_metadata_match(filename_title, matches):
-    """Auto-select only a unique, near-exact title match with a poster."""
+    """Auto-select a unique near-exact result independently verified by 2+ providers."""
     scored = sorted(
         ((metadata_match_score(filename_title, item), item) for item in matches),
-        key=lambda pair: pair[0],
-        reverse=True,
+        key=lambda pair: pair[0], reverse=True,
     )
     if not scored or scored[0][0] < 0.94:
         return None
-    # Do not auto-publish when multiple candidates are effectively tied.
-    if len(scored) > 1 and scored[1][0] >= 0.94:
+    if len(scored) > 1 and scored[1][0] >= scored[0][0] - 0.02:
         return None
     item = scored[0][1]
+    if int(item.get("provider_count", 1)) < 2:
+        return None
     if not (item.get("poster_url") or item.get("poster_path")):
         return None
     return item
-
 
 async def save_media(update, context):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
