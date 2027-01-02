@@ -20,4 +20,12 @@ class Settings:
     admin_password = os.getenv("ADMIN_PASSWORD", "change-this-password")
     session_secret = os.getenv("SESSION_SECRET", "change-this-long-random-secret")
 
+    # Telegram caption text-cleaning options (comma-separated words, old=new rules).
+    text_clean_enabled = os.getenv("TEXT_CLEAN_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+    text_remove_urls = os.getenv("TEXT_REMOVE_URLS", "true").lower() in ("1", "true", "yes", "on")
+    text_remove_usernames = os.getenv("TEXT_REMOVE_USERNAMES", "true").lower() in ("1", "true", "yes", "on")
+    text_remove_emojis = os.getenv("TEXT_REMOVE_EMOJIS", "true").lower() in ("1", "true", "yes", "on")
+    text_remove_words = [x.strip() for x in os.getenv("TEXT_REMOVE_WORDS", "").split(",") if x.strip()]
+    text_replace_rules = [x.strip() for x in os.getenv("TEXT_REPLACE_RULES", "").split(";") if "=" in x]
+
 settings = Settings()
