@@ -39,7 +39,7 @@ async def start(update, context):
 async def help_command(update, context):
     if update.effective_message:
         await update.effective_message.reply_text(
-            "Send a video/document to upload. I'll search IMDb first, then TMDB, TVmaze and OMDb for titles and posters.\n"
+            "Send a video/document to upload. I'll search TMDB first, then IMDb, TVmaze and OMDb for titles and posters.\n"
             "/stats - catalogue statistics\n/cancel - cancel pending upload\n"
             "/index - show indexing instructions\n/index_status - show new-post indexing totals\n"
             "/index_review - list uncertain matches\n"
