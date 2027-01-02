@@ -176,6 +176,21 @@ def clean_filename_for_tmdb(filename):
     name = re.sub(r"\s+", " ", name).strip()
     return name, year
 
+
+def extract_clean_search_title(filename, caption=""):
+    """Clean filename and caption before extracting the metadata search query."""
+    cleaned_filename = clean_caption(str(filename or ""))
+    query, year = clean_filename_for_tmdb(cleaned_filename)
+
+    # A generic Telegram fallback filename is not a useful title; try the caption.
+    generic = not query or re.fullmatch(r"(?:telegram file|file|video)\\s*\\d*", query, re.I)
+    if generic and caption:
+        cleaned_caption = clean_caption(caption)
+        caption_query, caption_year = clean_filename_for_tmdb(cleaned_caption)
+        if caption_query:
+            return caption_query, caption_year or year
+    return query, year
+
 async def tmdb_search(query, year=None):
     if not settings.tmdb_api_key:
         raise RuntimeError("TMDB_API_KEY is not configured in Koyeb.")
@@ -463,7 +478,8 @@ async def save_media(update, context):
             "quality": guess_quality(filename),
         }
         context.user_data["pending_media"] = pending
-        query, year = clean_filename_for_tmdb(filename)
+        # Clean both filename and caption before any metadata provider is queried.
+        query, year = extract_clean_search_title(filename, cleaned_caption)
         context.user_data["tmdb_matches"] = []
         if not query:
             return await msg.reply_text(
@@ -683,7 +699,9 @@ async def index_storage_channel_post(update, context):
         )
         return
     try:
-        query, year = clean_filename_for_tmdb(filename)
+        # Storage-channel indexing follows the same clean-before-search pipeline.
+        cleaned_caption = clean_caption(message.caption or "")
+        query, year = extract_clean_search_title(filename, cleaned_caption)
         if not query:
             await index_reviews.insert_one({
                 "storage_chat_id": chat_id, "storage_message_id": message_id,
