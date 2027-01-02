@@ -13,6 +13,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Mess
 from app.config import settings
 from app.database import titles, index_state, index_reviews
 from bot.metadata_enrichment import enrich_selected_metadata
+from bot.text_cleaner import clean_caption
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger(__name__)
@@ -42,8 +43,43 @@ async def help_command(update, context):
             "/stats - catalogue statistics\n/cancel - cancel pending upload\n"
             "/index - show indexing instructions\n/index_status - show new-post indexing totals\n"
             "/index_review - list uncertain matches\n"
+            "/clean_status - show caption-cleaning settings\n"
+            "/clean_preview - reply to a caption to preview cleaning\n"
             "For TV episodes, confirm the series, then season and episode."
         )
+
+
+async def clean_status(update, context):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    await msg.reply_text(
+        "MovieEra caption cleaning is " + ("ON" if settings.text_clean_enabled else "OFF") + "\n"
+        f"Remove links: {'ON' if settings.text_remove_urls else 'OFF'}\n"
+        f"Remove @usernames: {'ON' if settings.text_remove_usernames else 'OFF'}\n"
+        f"Remove emojis: {'ON' if settings.text_remove_emojis else 'OFF'}\n"
+        f"Custom blocked words: {len(settings.text_remove_words)}\n"
+        f"Replacement rules: {len(settings.text_replace_rules)}\n"
+        "Settings are controlled by Koyeb environment variables."
+    )
+
+
+async def clean_preview(update, context):
+    msg, user = update.effective_message, update.effective_user
+    if not msg or not user:
+        return
+    if not is_admin(user.id):
+        return await msg.reply_text("Not authorized.")
+    target = msg.reply_to_message
+    if not target:
+        return await msg.reply_text("Reply to a message containing a caption or text with /clean_preview.")
+    original = target.caption or target.text or ""
+    if not original:
+        return await msg.reply_text("The replied message has no caption or text.")
+    cleaned = clean_caption(original)
+    await msg.reply_text("CLEANED CAPTION PREVIEW\n\n" + (cleaned or "[Caption will be empty]")[:3900])
 
 
 async def stats(update, context):
@@ -410,8 +446,15 @@ async def save_media(update, context):
     if not media:
         return
     try:
+        cleaned_caption = clean_caption(msg.caption or "")
+        copy_options = {}
+        if msg.caption is not None:
+            copy_options["caption"] = cleaned_caption[:1024]
         copied = await context.bot.copy_message(
-            chat_id=int(settings.storage_channel_id), from_chat_id=chat.id, message_id=msg.message_id
+            chat_id=int(settings.storage_channel_id),
+            from_chat_id=chat.id,
+            message_id=msg.message_id,
+            **copy_options,
         )
         filename = getattr(media, "file_name", None) or f"telegram-file-{copied.message_id}"
         pending = {
@@ -766,6 +809,8 @@ async def start_bot():
     telegram_app.add_handler(CommandHandler("start", start))
     telegram_app.add_handler(CommandHandler("help", help_command))
     telegram_app.add_handler(CommandHandler("stats", stats))
+    telegram_app.add_handler(CommandHandler("clean_status", clean_status))
+    telegram_app.add_handler(CommandHandler("clean_preview", clean_preview))
     telegram_app.add_handler(CommandHandler("cancel", cancel))
     telegram_app.add_handler(CommandHandler("index", index_command))
     telegram_app.add_handler(CommandHandler("index_status", index_status_command))
